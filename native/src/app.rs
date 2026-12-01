@@ -6,7 +6,7 @@ use std::{
   io::Write,
   os::unix::fs::{OpenOptionsExt, PermissionsExt},
   path::{Path, PathBuf},
-  sync::{Mutex, MutexGuard, OnceLock, PoisonError},
+  sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
 use serde_json::{json, Value};
@@ -25,7 +25,7 @@ use crate::{
   fetch,
   miner::{self, Miner, Profile},
   net::{self, Endpoint, NodeTransport, Tor},
-  randomx,
+  randomx, socks,
 };
 
 type Daemon = MoneroDaemon<NodeTransport>;
@@ -92,6 +92,9 @@ pub struct App {
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
   mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+/// Longueur maximale d'un message d'erreur rendu à l'interface.
+const MAX_ERROR_TEXT: usize = 400;
 
 /// Message renvoyé quand aucun wallet n'est ouvert (l'interface s'en sert pour se verrouiller).
 fn locked_message() -> &'static str {
@@ -367,9 +370,11 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       // Avant tout appel réseau (le cœur revérifie de toute façon).
       vault::check_new_password(password).map_err(|e| e.to_string())?;
       let wallet = if cmd == "wallet_create" {
-        // La hauteur actuelle évite de scanner toute la chaîne pour un wallet neuf.
+        // La hauteur actuelle évite de scanner toute la chaîne pour un wallet neuf. Elle vient du
+        // nœud : `create` la refuse si elle est dans le futur (voir `Net::max_plausible_height`).
         let height = app.daemon().await?.latest_block_number().await.map_err(|e| e.to_string())? as u64;
-        Wallet::create(net, password, height)
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        Wallet::create(net, password, height, now)
       } else {
         let height = req.get("restore_height").and_then(Value::as_u64).unwrap_or(0);
         Wallet::restore(net, s(req, "mnemonic")?, password, height)
@@ -415,11 +420,17 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       if !pool.is_local() && tor.is_none() {
         return Err(t("Tor n'est pas encore prêt", "Tor is not ready yet").into());
       }
+      // P2Pool embarqué : le mineur ne parle au port local que si c'est bien notre P2Pool qui a
+      // accepté la connexion, pas un programme qui aurait pris le port à sa place.
+      let builtin = pool.is_local() && pool.port == p2pool::STRATUM_PORT && locked(&app.p2pool).is_some();
+      let local_peer: Option<miner::PeerCheck> = builtin
+        .then(|| Arc::new(move |port: u16| locked(&app.p2pool).as_mut().is_some_and(|p| p.serves(port))) as miner::PeerCheck);
       let config = miner::Config {
         pool,
         user: s(req, "user")?.to_owned(),
         pass: req.get("pass").and_then(Value::as_str).unwrap_or("x").to_owned(),
         profile,
+        local_peer,
       };
       let old = locked(&app.miner).take();
       if let Some(old) = old {
@@ -466,10 +477,14 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       let binary = PathBuf::from(s(req, "binary")?);
       let wallet = s(req, "wallet")?.to_owned();
       let dir = app.dir()?.join("p2pool");
+      // Tout le trafic de P2Pool sort par Tor, sur des circuits à lui (jamais ceux du nœud du
+      // wallet) : sans Tor, pas de P2Pool, plutôt qu'un repli en direct.
+      let tor = app.tor_isolated().ok_or(t("Tor n'est pas encore prêt", "Tor is not ready yet"))?;
+      let proxy = socks::Bridge::start(socks::through_tor(tor)).await?;
       let old = locked(&app.p2pool).take();
       let started = tokio::task::spawn_blocking(move || {
         drop(old);
-        P2Pool::start(&binary, &wallet, &dir, &p2pool::default_nodes())
+        P2Pool::start(&binary, &wallet, &dir, &p2pool::default_nodes(), proxy)
       })
       .await
       .map_err(|e| e.to_string())??;
@@ -575,6 +590,16 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
       Ok(json!({ "mnemonic": wallet.mnemonic().as_str() }))
     }
 
+    "rescan" => {
+      // Efface l'historique et repart de zéro : comme pour la phrase secrète, le mot de passe est
+      // exigé (un Mac laissé déverrouillé ne suffit pas à lancer des heures de rescan).
+      check_password(wallet, s(req, "password")?)?;
+      *app.prepared.lock().await = None;
+      wallet.rescan(req.get("from").and_then(Value::as_u64));
+      save(wallet, path)?;
+      Ok(wallet_info(wallet))
+    }
+
     "change_password" => {
       check_password(wallet, s(req, "password")?)?;
       let new = s(req, "new_password")?;
@@ -660,7 +685,9 @@ pub fn call(request: &str) -> String {
       } else {
         None
       };
-      json!({ "ok": false, "error": error, "code": code })
+      // Une erreur peut citer le nœud (motif de rejet d'une transaction, par exemple) : le texte
+      // affiché tient sur une ligne et reste court, quoi que le serveur ait répondu.
+      json!({ "ok": false, "error": net::untrusted_text(&error, MAX_ERROR_TEXT), "code": code })
     }
   };
   let text = envelope.to_string();
@@ -719,6 +746,20 @@ mod tests {
     // Le bon mot de passe passe le contrôle (et bute ensuite sur l'absence de nœud).
     let right = call(json!({ "cmd": "send_commit", "password": password }));
     assert_eq!((&right["ok"], &right["code"]), (&json!(false), &Value::Null));
+
+    // Un message d'erreur tient sur une ligne et reste court, quoi qu'il cite (ici la commande ;
+    // en vrai, la réponse d'un nœud).
+    let noisy = call(json!({ "cmd": format!("x\n\u{1b}[31m{}", "A".repeat(5000)) }));
+    let text = noisy["error"].as_str().unwrap();
+    assert!(text.chars().count() <= super::MAX_ERROR_TEXT && !text.chars().any(char::is_control), "{text}");
+
+    // Rescan : mot de passe exigé ; il repart de la hauteur demandée et l'état est enregistré.
+    assert_eq!(call(json!({ "cmd": "rescan", "password": "mauvais mot de passe" }))["code"], "bad_password");
+    let rescanned = call(json!({ "cmd": "rescan", "password": password, "from": 40 }));
+    assert_eq!((&rescanned["data"]["scanned_height"], &rescanned["data"]["restore_height"]), (&json!(40), &json!(40)));
+    assert_eq!(call(json!({ "cmd": "wallet_close" }))["ok"], true);
+    let reopened = call(json!({ "cmd": "wallet_open", "net": "stagenet", "password": password }));
+    assert_eq!(reopened["data"]["scanned_height"], 40);
 
     // La phrase secrète aussi.
     assert_eq!(call(json!({ "cmd": "mnemonic", "password": "mauvais mot de passe" }))["code"], "bad_password");

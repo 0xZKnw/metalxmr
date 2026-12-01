@@ -1,7 +1,7 @@
 # MetalXMR
 
 A native Monero wallet for macOS, with a built-in RandomX miner tuned for Apple Silicon.
-Everything goes through Tor, the keys never leave your Mac, and the interface speaks
+Payments, mining and updates go through Tor, the keys never leave your Mac, and the interface speaks
 English and French.
 
 > **Alpha software, not audited.** Use **stagenet** (the default) to try it. Do not put
@@ -14,8 +14,11 @@ English and French.
   wallet), subaddresses, sync, send with fee preview. Signing a transaction requires Touch ID or
   the password again: an unlocked Mac is not enough to spend.
 - **Private by default**: an embedded Tor client ([Arti](https://gitlab.torproject.org/tpo/core/arti))
-  carries all traffic. Cleartext connections are refused unless the node is a `.onion` or on
-  `localhost`; remote nodes must use TLS.
+  carries payments, fee and decoy requests, pools (the built-in P2Pool included) and updates.
+  Cleartext connections are refused unless the node is a `.onion` or on `localhost`; remote nodes
+  must use TLS. One thing does **not** go through Tor: block download while *Fast sync* is on (the
+  default: the nodes see your IP address and how old the wallet is, never your addresses or
+  amounts).
 - **Secure storage**: the wallet is an encrypted vault (Argon2id + XChaCha20-Poly1305, header
   authenticated), written atomically with `0600` permissions and excluded from backups. New
   passwords need at least 10 characters, 5 of them different.
@@ -29,6 +32,11 @@ English and French.
   screenshots while displayed.
 - **Miner**: RandomX with the ARM64 JIT and hardware AES, full 2 GiB dataset built on all cores,
   pipelined hashing, Stratum client (P2Pool or any pool). Pauses on battery and on thermal pressure.
+  The built-in P2Pool sends all its traffic (peers, node RPC and ZMQ, no local DNS) through the
+  app's Tor client, over a local SOCKS5 bridge reserved to it: neither its peers nor the Monero
+  nodes see your IP address next to the wallet's main address, which is public on the sidechain.
+  A remote pool (`.onion` or `tls://`) is reached through Tor as well. The miner only talks to the
+  local P2Pool port after checking that the built-in P2Pool is the process behind it.
 - **Hardened runtime**: the only entitlement is `allow-jit`, needed by RandomX.
 
 ### What it does not protect against
@@ -40,7 +48,8 @@ English and French.
   (`METALXMR_SIGN_IDENTITY`, see `scripts/build-app.sh`) removes the first of these.
 - **A lying node.** Blocks are not verified (no proof-of-work check), so a public node can show an
   incoming payment that does not exist or weaken the anonymity of what you send. It cannot spend
-  your funds. For meaningful amounts, use your own node.
+  your funds. For meaningful amounts, use your own node. *Settings → Rescan the chain* rebuilds
+  the balance and history from another node.
 
 ### Miner profiles (measured on an Apple M5, 4 P-cores + 6 E-cores)
 

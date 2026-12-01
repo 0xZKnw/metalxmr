@@ -316,7 +316,7 @@ struct MiningView: View {
           VStack(alignment: .leading, spacing: 12) {
             Text("Pool").font(.system(size: 15, weight: .medium))
             TextField(t("hôte:port", "host:port"), text: $model.pool).field().disabled(model.miner.running)
-            Text(t("Par défaut : P2Pool intégré (127.0.0.1:3333), lancé avec le minage sur la sidechain nano, faite pour les petits hashrates. Pool décentralisé, sans frais ni tiers de confiance : les gains arrivent directement à l'adresse principale du portefeuille, qui est publique sur la sidechain. Un pool distant est joint via Tor et doit être en .onion ou tls://.", "Default: built-in P2Pool (127.0.0.1:3333), started with mining on the nano sidechain, made for small hashrates. Decentralized, no fees, no trusted third party: rewards go straight to the wallet's main address, which is public on the sidechain. A remote pool is reached through Tor and must be .onion or tls://."))
+            Text(t("Par défaut : P2Pool intégré (127.0.0.1:3333), lancé avec le minage sur la sidechain nano, faite pour les petits hashrates. Pool décentralisé, sans frais ni tiers de confiance : les gains arrivent directement à l'adresse principale du portefeuille, qui est publique sur la sidechain. P2Pool passe lui aussi par Tor : ni ses pairs ni les nœuds Monero ne voient votre adresse IP. Un pool distant est joint via Tor et doit être en .onion ou tls://.", "Default: built-in P2Pool (127.0.0.1:3333), started with mining on the nano sidechain, made for small hashrates. Decentralized, no fees, no trusted third party: rewards go straight to the wallet's main address, which is public on the sidechain. P2Pool goes through Tor too: neither its peers nor the Monero nodes see your IP address. A remote pool is reached through Tor and must be .onion or tls://."))
               .caption()
             Text(t("\(model.cores.p) cœurs performants · \(model.cores.e) efficaces · \(model.cpuInfo)", "\(model.cores.p) performance cores · \(model.cores.e) efficiency · \(model.cpuInfo)"))
               .font(.system(size: 12)).foregroundStyle(Theme.tertiary)
@@ -491,6 +491,7 @@ struct SettingsView: View {
             .caption()
         }
       }
+      RescanCard()
       UpdatesCard()
       }
     }
@@ -538,6 +539,59 @@ struct SettingsView: View {
   }
 }
 
+
+// MARK: Rescan
+
+/// Rescanner la chaîne : remet d'aplomb un solde ou un historique appris d'un nœud qui a menti.
+struct RescanCard: View {
+  @EnvironmentObject var model: AppModel
+  @State private var password = ""
+  @State private var height = ""
+  @State private var busy = false
+  @State private var error: String?
+  @State private var done = false
+
+  /// Champ vide : depuis la hauteur de restauration. Sinon un nombre entier positif.
+  private var from: Int?? {
+    let text = height.trimmingCharacters(in: .whitespaces)
+    if text.isEmpty { return .some(nil) }
+    guard let n = Int(text), n >= 0 else { return nil }
+    return .some(n)
+  }
+
+  var body: some View {
+    Card {
+      VStack(alignment: .leading, spacing: 12) {
+        Text(t("Rescanner la chaîne", "Rescan the chain")).font(.system(size: 15, weight: .medium))
+        TextField(
+          t("Depuis le bloc (vide : \(grouped(model.wallet.restoreHeight)))", "From block (empty: \(grouped(model.wallet.restoreHeight)))"),
+          text: $height
+        ).field()
+        SecureField(t("Mot de passe", "Password"), text: $password).field().onSubmit { Task { await rescan() } }
+        ErrorText(text: error)
+        Button(busy ? "…" : (done ? t("Rescan lancé", "Rescan started") : t("Rescanner", "Rescan"))) { Task { await rescan() } }
+          .buttonStyle(.pillSmall).disabled(busy || password.isEmpty || from == nil)
+        Text(t(
+          "Efface le solde et l'historique lus sur la chaîne, puis les relit depuis ce bloc. À utiliser si un nœud a affiché des paiements faux ou en a caché, de préférence après avoir changé de nœud. Vos clés et vos adresses ne changent pas.",
+          "Erases the balance and history read from the chain, then reads them again from that block. Use it if a node showed payments that do not exist or hid some, ideally after switching nodes. Your keys and addresses do not change."))
+          .caption()
+      }
+    }
+  }
+
+  private func rescan() async {
+    guard !busy, !password.isEmpty, let from else { return }
+    busy = true
+    defer { busy = false }
+    do {
+      try await model.rescan(password: password, from: from)
+      error = nil
+      done = true
+      height = ""
+    } catch { self.error = error.localizedDescription }
+    password = ""
+  }
+}
 
 // MARK: Mises à jour
 
