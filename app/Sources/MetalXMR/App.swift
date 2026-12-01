@@ -3,16 +3,17 @@ import SwiftUI
 @main
 struct MetalXMRApp: App {
   @StateObject private var model = AppModel()
+  @AppStorage("menuBar") private var menuBar = true
 
   var body: some Scene {
-    WindowGroup(Brand.name) {
+    WindowGroup(Brand.name, id: "main") {
       RootView()
         .environmentObject(model)
         .environmentObject(model.updater)
         .frame(minWidth: 940, minHeight: 620)
         .preferredColorScheme(.dark)
         .tint(.white)
-        .task { await model.start() }
+        .task { await model.startOnce() }
     }
     .windowStyle(.hiddenTitleBar)
     .defaultSize(width: 1160, height: 760)
@@ -23,6 +24,14 @@ struct MetalXMRApp: App {
           .disabled(model.phase != .ready)
       }
       CommandGroup(replacing: .newItem) {}
+    }
+
+    // Barre de menus : hashrate, solde (déverrouillé), minage et verrouillage sans ouvrir la fenêtre.
+    MenuBarExtra(isInserted: $menuBar) {
+      MenuBarView().environmentObject(model)
+    } label: {
+      Image(systemName: model.miner.running && !model.miner.paused ? "cpu.fill" : "cpu")
+      if model.miner.running { Text("\(Int(model.miner.hashrate10)) H/s") }
     }
   }
 }
@@ -46,6 +55,9 @@ struct RootView: View {
           Text(t("Connexion impossible", "Cannot connect")).font(.system(size: 24, weight: .semibold))
           Text(message).font(.system(size: 15)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
           Button(t("Réessayer", "Try again")) { Task { await model.start() } }.buttonStyle(.pill).padding(.top, 8)
+          Button(t("Continuer hors ligne", "Continue offline")) { Task { await model.startOffline() } }.buttonStyle(.pillSecondary)
+          Text(t("Hors ligne : pas de solde ni d'envoi, mais vous pouvez créer un portefeuille et signer des transactions préparées sur une autre machine.", "Offline: no balance and no sending, but you can create a wallet and sign transactions prepared on another machine."))
+            .caption().multilineTextAlignment(.center)
         }
         .frame(maxWidth: 360)
         .padding(30)
@@ -68,13 +80,15 @@ enum Brand {
 }
 
 enum Screen: String, CaseIterable, Identifiable {
-  case home, receive, send, mining, settings
+  case home, receive, send, contacts, mining, offline, settings
   var id: String { rawValue }
   var title: String {
     switch self {
     case .home: t("Aperçu", "Overview")
     case .receive: t("Recevoir", "Receive")
     case .send: t("Envoyer", "Send")
+    case .contacts: t("Carnet", "Contacts")
+    case .offline: t("Hors ligne", "Offline")
     case .mining: t("Minage", "Mining")
     case .settings: t("Réglages", "Settings")
     }
@@ -84,6 +98,8 @@ enum Screen: String, CaseIterable, Identifiable {
     case .home: "square.grid.2x2"
     case .receive: "arrow.down"
     case .send: "arrow.up"
+    case .contacts: "person.2"
+    case .offline: "lock.shield"
     case .mining: "cpu"
     case .settings: "gearshape"
     }
@@ -93,8 +109,10 @@ enum Screen: String, CaseIterable, Identifiable {
     case .home: "1"
     case .receive: "2"
     case .send: "3"
-    case .mining: "4"
-    case .settings: "5"
+    case .contacts: "4"
+    case .mining: "5"
+    case .offline: "6"
+    case .settings: "7"
     }
   }
 }
@@ -102,7 +120,12 @@ enum Screen: String, CaseIterable, Identifiable {
 /// Fenêtre principale : barre latérale + contenu.
 struct MainView: View {
   @EnvironmentObject var model: AppModel
-  @State private var screen: Screen = .home
+  #if DEMO
+    /// Aperçu : l'écran de départ se choisit par une variable d'environnement.
+    @State private var screen = Screen(rawValue: ProcessInfo.processInfo.environment["METALXMR_DEMO_SCREEN"] ?? "") ?? .home
+  #else
+    @State private var screen: Screen = .home
+  #endif
 
   var body: some View {
     HStack(spacing: 0) {
@@ -114,6 +137,8 @@ struct MainView: View {
           case .home: HomeView(screen: $screen)
           case .receive: ReceiveView()
           case .send: SendView()
+          case .contacts: ContactsView()
+          case .offline: OfflineView()
           case .mining: MiningView()
           case .settings: SettingsView()
           }
@@ -183,8 +208,20 @@ struct Sidebar: View {
       }
 
       VStack(alignment: .leading, spacing: 9) {
-        statusLine(icon: "shield.lefthalf.filled", text: t("Tor actif", "Tor active"), tint: Theme.good)
-        if let error = model.syncError {
+        if model.offline {
+          statusLine(icon: "wifi.slash", text: t("Hors ligne", "Offline"), tint: Theme.warn)
+            .help(t("Ni Tor ni nœud : le solde n'est pas mis à jour", "No Tor, no node: the balance is not updated"))
+        } else {
+          statusLine(icon: "shield.lefthalf.filled", text: t("Tor actif", "Tor active"), tint: Theme.good)
+        }
+        if model.wallet.viewOnly {
+          statusLine(icon: "eye", text: t("Lecture seule", "View-only"), tint: Theme.secondary)
+        }
+        if !model.walletName.isEmpty {
+          statusLine(icon: "wallet.bifold", text: model.walletName, tint: Theme.secondary)
+        }
+        if model.offline {
+        } else if let error = model.syncError {
           statusLine(icon: "exclamationmark.triangle.fill", text: t("Nœud injoignable", "Node unreachable"), tint: Theme.warn).help(error)
         } else if model.syncRemaining > 2 {
           statusLine(icon: "arrow.triangle.2.circlepath", text: syncStatus, tint: Theme.secondary)

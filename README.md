@@ -37,6 +37,28 @@ English and French.
   nodes see your IP address next to the wallet's main address, which is public on the sidechain.
   A remote pool (`.onion` or `tls://`) is reached through Tor as well. The miner only talks to the
   local P2Pool port after checking that the built-in P2Pool is the process behind it.
+- **Address book, labels and notes**, stored in the encrypted vault. Pay several recipients in one
+  transaction, paste a `monero:` payment link, request an amount with a QR code, export the history
+  as CSV, and copy a **payment proof** (transaction key, checkable with `check_tx_key` in the
+  official wallet) for anything this wallet sent.
+- **Several wallets** per network, and **view-only wallets** (primary address + secret view key, or
+  a file exported by another MetalXMR).
+- **Offline signing**: a view-only wallet on a connected Mac prepares the transaction, the Mac that
+  holds the keys rebuilds it from its parts, shows what it is about to sign and signs it without
+  any network (*Continue offline* at launch), and the connected Mac broadcasts it. Key images go
+  back the same way so the view-only wallet recognises spends.
+- **Proof-of-work check** (mainnet): every block that carries a payment to the wallet, and one
+  random block per batch, must have a RandomX hash below a difficulty floor built into the app
+  (one eighth of the difficulty observed at that height). A node can no longer invent a payment
+  for free: it has to give up a real block. See `native/src/pow.rs` for what this does not cover.
+- **Mining extras**: hashrate chart, expected earnings per day, mining rewards received, a
+  schedule (hours, idle only, quiet mode), a built-in benchmark of the three profiles, mining at
+  launch and opening at login.
+- **Node list** with response times through Tor and automatic failover between your own nodes.
+- **Menu bar icon** and optional notifications (payment received, P2Pool share found).
+- **Optional**: keep syncing while locked (only the view key stays in memory), and the XMR price
+  in EUR or USD (off by default; one request to Kraken through Tor, on its own circuits, with no
+  address or amount in it).
 - **Hardened runtime**: the only entitlement is `allow-jit`, needed by RandomX.
 
 ### What it does not protect against
@@ -46,9 +68,11 @@ English and French.
   to guess its password offline, or show its own Touch ID prompt to obtain the password. Only touch
   the sensor for a prompt you triggered yourself. Signing with a Developer ID
   (`METALXMR_SIGN_IDENTITY`, see `scripts/build-app.sh`) removes the first of these.
-- **A lying node.** Blocks are not verified (no proof-of-work check), so a public node can show an
-  incoming payment that does not exist or weaken the anonymity of what you send. It cannot spend
-  your funds. For meaningful amounts, use your own node. *Settings → Rescan the chain* rebuilds
+- **A lying node with hashpower.** The proof-of-work check (mainnet only) makes an invented payment
+  cost a mined block, but transactions inside a block are not validated and stagenet is not
+  checked at all: a node can still weaken the anonymity of what you send, and a miner willing to
+  burn a block can still show a payment that does not exist. It cannot spend your funds. For
+  meaningful amounts, use your own node. *Settings → Rescan the chain* rebuilds
   the balance and history from another node.
 
 ### Miner profiles (measured on an Apple M5, 4 P-cores + 6 E-cores)

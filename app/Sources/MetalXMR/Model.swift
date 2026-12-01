@@ -11,6 +11,8 @@ struct WalletInfo {
   var scannedHeight = 0
   /// Hauteur où le scan a commencé (création ou restauration du wallet).
   var restoreHeight = 0
+  /// Lecture seule : voit les paiements reçus, ne peut pas signer.
+  var viewOnly = false
 
   init() {}
   init(_ d: [String: Any]) {
@@ -21,6 +23,7 @@ struct WalletInfo {
     pendingOut = d["pending_out"] as? String ?? "0"
     scannedHeight = d["scanned_height"] as? Int ?? 0
     restoreHeight = d["restore_height"] as? Int ?? 0
+    viewOnly = d["view_only"] as? Bool ?? false
   }
 }
 
@@ -33,6 +36,15 @@ struct TxEntry: Identifiable {
   let height: Int?
   let time: Date?
   let confirmations: Int
+  /// Tous les destinataires d'un envoi fait par ce wallet.
+  let dests: [Dest]
+  /// Récompense de minage (paiement P2Pool ou bloc trouvé).
+  let coinbase: Bool
+  /// Sous-adresse qui a reçu le paiement, et son libellé.
+  let subaddress: Int?
+  let label: String?
+  let note: String?
+  let hasProof: Bool
 
   init(_ d: [String: Any]) {
     id = d["tx"] as? String ?? UUID().uuidString
@@ -43,6 +55,39 @@ struct TxEntry: Identifiable {
     height = d["height"] as? Int
     time = (d["time"] as? Double).map { Date(timeIntervalSince1970: $0) }
     confirmations = d["confirmations"] as? Int ?? 0
+    dests = Dest.list(d["dests"])
+    coinbase = d["coinbase"] as? Bool ?? false
+    subaddress = d["subaddress"] as? Int
+    label = d["label"] as? String
+    note = d["note"] as? String
+    hasProof = d["has_proof"] as? Bool ?? false
+  }
+}
+
+/// Destinataire d'un envoi et son montant (en XMR).
+struct Dest: Equatable {
+  let dest: String
+  let amount: String
+
+  static func list(_ value: Any?) -> [Dest] {
+    (value as? [[String: Any]] ?? []).map { Dest(dest: $0["dest"] as? String ?? "", amount: $0["amount"] as? String ?? "0") }
+  }
+}
+
+struct AddressEntry: Identifiable {
+  let index: Int
+  let address: String
+  let label: String?
+  var id: Int { index }
+}
+
+struct Contact: Identifiable, Equatable {
+  let name: String
+  let address: String
+  var id: String { address }
+
+  static func list(_ value: Any?) -> [Contact] {
+    (value as? [[String: Any]] ?? []).map { Contact(name: $0["name"] as? String ?? "", address: $0["address"] as? String ?? "") }
   }
 }
 
@@ -111,9 +156,24 @@ struct MinerStats {
 
 struct Prepared {
   let dest: String
+  let dests: [Dest]
   let amount: String
   let fee: String
   let total: String
+  /// Préparée par un wallet en lecture seule : à exporter pour être signée hors ligne.
+  var viewOnly = false
+  /// Monnaie rendue (connue seulement à la relecture hors ligne).
+  var change: String?
+
+  init(_ r: [String: Any]) {
+    dests = Dest.list(r["dests"])
+    dest = r["dest"] as? String ?? dests.first?.dest ?? ""
+    amount = r["amount"] as? String ?? ""
+    fee = r["fee"] as? String ?? ""
+    total = r["total"] as? String ?? ""
+    viewOnly = r["view_only"] as? Bool ?? false
+    change = r["change"] as? String
+  }
 }
 
 enum Phase: Equatable {
@@ -156,7 +216,8 @@ final class AppModel: ObservableObject {
   @Published var torReady = false
   @Published var wallet = WalletInfo()
   @Published var history: [TxEntry] = []
-  @Published var addresses: [(index: Int, address: String)] = []
+  @Published var addresses: [AddressEntry] = []
+  @Published var contacts: [Contact] = []
   @Published var syncing = false
   /// Hauteur scannée au déverrouillage : origine de la barre de progression.
   @Published var syncStart = 0
@@ -168,6 +229,90 @@ final class AppModel: ObservableObject {
   @Published var p2pool = P2PoolStats()
   @Published var cpuInfo = ""
   @Published var cores = (p: 0, e: 0)
+
+  // MARK: Ajouts (voir ModelFeatures.swift pour la logique)
+
+  /// Wallet courant de ce réseau (vide : celui par défaut) et wallets existants.
+  @Published var walletName: String = UserDefaults.standard.string(forKey: "walletName-" + (UserDefaults.standard.string(forKey: "net") ?? "stagenet")) ?? ""
+  @Published var walletNames: [String] = [""]
+  /// Clé du mot de passe confié à Touch ID : un par wallet.
+  var bioKey: String { walletName.isEmpty ? net : "\(net)-\(walletName)" }
+  /// Sans réseau : ni Tor ni nœud. Sert à signer des transactions sur une machine isolée.
+  @Published var offline = false
+  /// Vérifie la preuve de travail des blocs qui portent un paiement (mainnet).
+  @Published var powCheck: Bool = UserDefaults.standard.object(forKey: "powCheck") as? Bool ?? true {
+    didSet { UserDefaults.standard.set(powCheck, forKey: "powCheck") }
+  }
+  /// Continue de lire la chaîne quand le wallet est verrouillé (la clé de vue reste en mémoire).
+  @Published var syncWhileLocked: Bool = UserDefaults.standard.object(forKey: "syncWhileLocked") as? Bool ?? false {
+    didSet { UserDefaults.standard.set(syncWhileLocked, forKey: "syncWhileLocked") }
+  }
+  /// Verrouillé, avec la synchronisation qui continue.
+  @Published var watching = false
+  /// Reçu pendant le verrouillage (XMR), affiché sur l'écran de déverrouillage.
+  @Published var watchReceived = "0"
+  var watchTask: Task<Void, Never>?
+  @Published var notifications: Bool = UserDefaults.standard.object(forKey: "notifications") as? Bool ?? false {
+    didSet {
+      UserDefaults.standard.set(notifications, forKey: "notifications")
+      if notifications { Notifier.requestPermission() }
+    }
+  }
+  /// Devise d'affichage : "off" (aucune requête), "eur" ou "usd".
+  @Published var fiat: String = UserDefaults.standard.string(forKey: "fiat") ?? "off" {
+    didSet {
+      UserDefaults.standard.set(fiat, forKey: "fiat")
+      if fiat != "off" { Task { await refreshPrice() } }
+    }
+  }
+  @Published var price: [String: Double] = [:]
+  /// Hashrate relevé toutes les 10 s (une heure au plus), pour le graphique.
+  @Published var hashHistory: [Double] = []
+  /// Difficulté du réseau et récompense de bloc (XMR), pour estimer les gains.
+  @Published var networkDifficulty = 0.0
+  @Published var blockReward = 0.0
+  /// Plage horaire de minage (heures locales, fin exclue ; peut passer minuit).
+  @Published var scheduleOn: Bool = UserDefaults.standard.bool(forKey: "scheduleOn") {
+    didSet { UserDefaults.standard.set(scheduleOn, forKey: "scheduleOn") }
+  }
+  @Published var scheduleStart: Int = UserDefaults.standard.object(forKey: "scheduleStart") as? Int ?? 22 {
+    didSet { UserDefaults.standard.set(scheduleStart, forKey: "scheduleStart") }
+  }
+  @Published var scheduleEnd: Int = UserDefaults.standard.object(forKey: "scheduleEnd") as? Int ?? 7 {
+    didSet { UserDefaults.standard.set(scheduleEnd, forKey: "scheduleEnd") }
+  }
+  /// Ne mine que lorsque le Mac est inactif.
+  @Published var idleOnly: Bool = UserDefaults.standard.bool(forKey: "idleOnly") {
+    didSet { UserDefaults.standard.set(idleOnly, forKey: "idleOnly") }
+  }
+  /// Suspend dès que le Mac tiédit (silencieux), au lieu d'attendre une vraie chauffe.
+  @Published var strictThermal: Bool = UserDefaults.standard.bool(forKey: "strictThermal") {
+    didSet { UserDefaults.standard.set(strictThermal, forKey: "strictThermal") }
+  }
+  /// Pourquoi le minage est suspendu (nil : il tourne).
+  @Published var pauseReason: String?
+  @Published var bench: [String: Double] = [:]
+  @Published var benchBusy = false
+  @Published var benchError: String?
+  /// Mine dès le lancement, wallet verrouillé, vers `miningAddress` (adresse publique gardée
+  /// en clair dans les réglages, seulement si cette option est activée).
+  @Published var mineAtLaunch: Bool = UserDefaults.standard.bool(forKey: "mineAtLaunch") {
+    didSet {
+      UserDefaults.standard.set(mineAtLaunch, forKey: "mineAtLaunch")
+      rememberMiningAddress()
+    }
+  }
+  @Published var launchAtLogin = LoginItem.enabled
+  @Published var loginItemError: String?
+  /// Nœuds favoris de ce réseau, essayés dans l'ordre ; bascule automatique si l'un tombe.
+  @Published var favoriteNodes: [String] = UserDefaults.standard.stringArray(forKey: "nodes-" + (UserDefaults.standard.string(forKey: "net") ?? "stagenet")) ?? [] {
+    didSet { UserDefaults.standard.set(favoriteNodes, forKey: "nodes-\(net)") }
+  }
+  /// Temps de réponse mesuré par nœud (texte prêt à afficher).
+  @Published var nodeLatency: [String: String] = [:]
+  var syncFailures = 0
+  var minerTicks = 0
+  var lastShares = 0
 
   // Réglages persistés (aucun secret).
   @Published var customNode: String = UserDefaults.standard.string(forKey: "customNode") ?? "" {
@@ -218,7 +363,7 @@ final class AppModel: ObservableObject {
     didSet {
       UserDefaults.standard.set(touchIDWanted, forKey: "touchID")
       // Désactivé : on oublie le mot de passe de tous les réseaux, pas seulement du réseau courant.
-      if !touchIDWanted { for n in ["mainnet", "stagenet", "testnet"] { Biometrics.remove(dir: dataDir, net: n) } }
+      if !touchIDWanted { Biometrics.removeAll(dir: dataDir) }
       refreshTouchID()
     }
   }
@@ -227,13 +372,13 @@ final class AppModel: ObservableObject {
   let touchIDAvailable = Biometrics.available
 
   func refreshTouchID() {
-    touchIDReady = touchIDAvailable && touchIDWanted && Biometrics.isEnrolled(dataDir, net)
+    touchIDReady = touchIDAvailable && touchIDWanted && Biometrics.isEnrolled(dataDir, bioKey)
   }
 
   /// Après une saisie réussie du mot de passe, l'enregistre derrière Touch ID si souhaité.
   private func enrollTouchID(_ password: String) {
-    guard touchIDAvailable, touchIDWanted, !Biometrics.isEnrolled(dataDir, net) else { return }
-    try? Biometrics.enroll(password: password, dir: dataDir, net: net)
+    guard touchIDAvailable, touchIDWanted, !Biometrics.isEnrolled(dataDir, bioKey) else { return }
+    try? Biometrics.enroll(password: password, dir: dataDir, net: bioKey)
     refreshTouchID()
   }
 
@@ -242,17 +387,21 @@ final class AppModel: ObservableObject {
     #if DEMO
       return nil
     #endif
+    // Le wallet visé est fixé avant la demande d'empreinte : si le réseau ou le wallet change
+    // pendant qu'elle est affichée, ce mot de passe n'ouvre rien d'autre.
+    let key = bioKey
     do {
       let unlocked = try await Biometrics.unlock(
-        dir: dataDir, net: net, reason: t("déverrouiller votre portefeuille", "unlock your wallet"))
+        dir: dataDir, net: key, reason: t("déverrouiller votre portefeuille", "unlock your wallet"))
+      guard key == bioKey, phase == .locked else { return nil }
       do {
         try await unlock(password: unlocked.password, enroll: false)
         // Ancien format (taille du fichier liée à la longueur du mot de passe) : réécrit.
-        if unlocked.legacy { try? Biometrics.enroll(password: unlocked.password, dir: dataDir, net: net) }
+        if unlocked.legacy { try? Biometrics.enroll(password: unlocked.password, dir: dataDir, net: key) }
         return nil
       } catch {
         // Le mot de passe a changé depuis l'enregistrement : on oublie l'ancien.
-        Biometrics.remove(dir: dataDir, net: net)
+        Biometrics.remove(dir: dataDir, net: key)
         refreshTouchID()
         return t("Touch ID n'est plus à jour : entrez le mot de passe.", "Touch ID is out of date: enter your password.")
       }
@@ -305,7 +454,7 @@ final class AppModel: ObservableObject {
       let base = miner.height > 0 ? t("Minage · bloc \(miner.height)", "Mining · block \(miner.height)") : t("Minage", "Mining")
       guard profile == "auto" else { return base }
       return base + (autoBoosting ? t(" · Auto, boost (Mac inactif)", " · Auto, boosting (Mac idle)") : t(" · Auto, Éco", " · Auto, Eco"))
-    case "paused": return t("En pause (batterie ou chauffe)", "Paused (battery or heat)")
+    case "paused": return pauseReason ?? t("En pause", "Paused")
     case "retrying": return miner.message.isEmpty ? t("Reconnexion…", "Reconnecting…") : miner.message
     default: return t("À l'arrêt", "Stopped")
     }
@@ -346,6 +495,15 @@ final class AppModel: ObservableObject {
     Biometrics.isEnrolled(dataDirectory, $0)
   }
 
+  /// Démarrage à l'ouverture de la fenêtre : une seule fois, même si elle est fermée puis
+  /// rouverte depuis la barre de menus.
+  func startOnce() async {
+    guard !started else { return }
+    started = true
+    await start()
+  }
+  private var started = false
+
   func start() async {
     #if DEMO
       loadDemo()
@@ -361,17 +519,18 @@ final class AppModel: ObservableObject {
       values.isExcludedFromBackup = true
       try? dir.setResourceValues(values)
 
+      offline = false
       phase = .starting(t("Démarrage de Tor…", "Starting Tor…"))
       try await Core.call("tor_start")
       torReady = true
       updater.startAutomaticCheck()
       phase = .starting(t("Connexion à un nœud Monero via Tor…", "Connecting to a Monero node through Tor…"))
       try await connectNode()
-      let exists = try await Core.call("wallet_exists", ["net": net])["exists"] as? Bool ?? false
-      refreshTouchID()
-      phase = exists ? .locked : .onboarding
+      await showWalletGate()
       installLockTriggers()
       startMinerLoop()
+      if fiat != "off" { Task { await refreshPrice() } }
+      await autoStartMining()
     } catch {
       phase = .failed(error.localizedDescription)
     }
@@ -397,7 +556,17 @@ final class AppModel: ObservableObject {
         TxEntry(["tx": "77b2e4410a…", "amount": "1.5", "incoming": false, "fee": "0.00003062", "dest": "78MQEcHpYfGT…", "height": 2_261_900, "time": now - 90_000, "confirmations": 690]),
         TxEntry(["tx": "0c9d2f5e61…", "amount": "9.44003062", "incoming": true, "height": 2_260_100, "time": now - 300_000, "confirmations": 2490]),
       ]
-      addresses = [(0, wallet.address), (1, "78MQEcHpYfGTYJZHxmuHuFKd2C9MnmU7s1NbMPDeVndqMZfo1JPiPeDCLFzVZkVdgAgTGtoE2FyFoHF3xEuDEbvPMF2GZXF")]
+      let sub = "78MQEcHpYfGTYJZHxmuHuFKd2C9MnmU7s1NbMPDeVndqMZfo1JPiPeDCLFzVZkVdgAgTGtoE2FyFoHF3xEuDEbvPMF2GZXF"
+      addresses = [AddressEntry(index: 0, address: wallet.address, label: nil), AddressEntry(index: 1, address: sub, label: t("Boutique en ligne", "Online shop"))]
+      contacts = [Contact(name: "Alice", address: sub)]
+      history.insert(TxEntry(["tx": "5e1f09aa37…", "amount": "0.0042", "incoming": true, "coinbase": true, "height": 2_262_400, "time": now - 20_000, "confirmations": 190]), at: 1)
+      price = ["eur": 356.9, "usd": 387.4]
+      networkDifficulty = 778e9
+      blockReward = 0.6285
+      hashHistory = (0 ..< 120).map { (i: Int) -> Double in
+        let wave: Double = 140 * sin(Double(i) / 7)
+        return 2300 + wave + Double((i * 37) % 60)
+      }
       if ProcessInfo.processInfo.environment["METALXMR_DEMO_SYNC"] != nil {
         syncStart = 2_150_000
         wallet.scannedHeight = 2_201_340
@@ -414,12 +583,25 @@ final class AppModel: ObservableObject {
     }
   #endif
 
-  func connectNode() async throws {
-    let candidates = customNode.isEmpty ? (Nodes.defaults[net] ?? []) : [customNode]
+  /// Nœuds à essayer, dans l'ordre : le nœud choisi, puis les favoris ; à défaut, les nœuds
+  /// publics. Un nœud choisi par l'utilisateur n'est jamais remplacé en douce par un nœud public.
+  var usesDefaultNodes: Bool { customNode.isEmpty && favoriteNodes.isEmpty }
+  var nodeCandidates: [String] {
+    if usesDefaultNodes { return Nodes.defaults[net] ?? [] }
+    return (customNode.isEmpty ? [] : [customNode]) + favoriteNodes.filter { $0 != customNode }
+  }
+
+  /// Se connecte au premier nœud qui répond. `after` : commence par celui qui suit ce nœud
+  /// (bascule quand le nœud courant ne répond plus). `only` : ce nœud ou rien.
+  func connectNode(after current: String? = nil, only: String? = nil) async throws {
+    var candidates = only.map { [$0] } ?? nodeCandidates
+    if let current, let at = candidates.firstIndex(of: current), candidates.count > 1 {
+      candidates = Array(candidates[(at + 1)...] + candidates[...at])
+    }
     var lastError: Error = CoreError(message: t("Aucun nœud configuré pour ce réseau", "No node configured for this network"))
     for url in candidates {
       do {
-        let sources = customNode.isEmpty ? (Nodes.blockSources[net] ?? []).filter { $0 != url } : []
+        let sources = usesDefaultNodes ? (Nodes.blockSources[net] ?? []).filter { $0 != url } : []
         let res = try await Core.call("node_connect", ["url": url, "direct_sync": fastSync, "block_sources": sources])
         nodeURL = url
         nodeHeight = res["height"] as? Int ?? 0
@@ -431,28 +613,51 @@ final class AppModel: ObservableObject {
   }
 
   func switchNet(_ new: String) async {
-    guard new != net else { return }
+    guard new != net, !switching else { return }
+    switching = true
+    defer { switching = false }
+    // L'écran d'attente d'abord. Sans cela, verrouiller affichait un instant l'écran de
+    // déverrouillage de l'ancien réseau : Touch ID se déclenchait pour lui, et son wallet se
+    // rouvrait pendant que l'app passait à l'autre réseau, qui semblait alors garder le même.
+    phase = .starting(t("Changement de réseau…", "Switching network…"))
     // P2Pool et le mineur versent à l'adresse du réseau quitté : on les arrête.
     if miner.running || p2pool.running { await stopMiner() }
-    await lock()
+    await lock(keepWatching: false)
     net = new
     UserDefaults.standard.set(new, forKey: "net")
+    walletName = UserDefaults.standard.string(forKey: "walletName-\(new)") ?? ""
+    favoriteNodes = UserDefaults.standard.stringArray(forKey: "nodes-\(new)") ?? []
     customNode = ""
+    nodeLatency = [:]
+    networkDifficulty = 0
+    guard !offline else {
+      await showWalletGate()
+      return
+    }
     phase = .starting(t("Connexion à un nœud Monero via Tor…", "Connecting to a Monero node through Tor…"))
     do {
       try await connectNode()
-      let exists = try await Core.call("wallet_exists", ["net": net])["exists"] as? Bool ?? false
-      refreshTouchID()
-      phase = exists ? .locked : .onboarding
+      await showWalletGate()
     } catch {
       phase = .failed(error.localizedDescription)
     }
   }
 
+  /// Vrai pendant un changement de réseau ou de wallet : rien d'autre ne doit ouvrir un wallet.
+  var switching = false
+
+  /// Écran de déverrouillage si le wallet courant existe, sinon création ou restauration.
+  func showWalletGate() async {
+    let exists = (try? await Core.call("wallet_exists", ["net": net, "wallet": walletName])["exists"] as? Bool) ?? false
+    walletNames = (try? await Core.call("wallet_list", ["net": net])["wallets"] as? [String]) ?? [""]
+    refreshTouchID()
+    phase = exists ? .locked : .onboarding
+  }
+
   // MARK: Wallet
 
   func create(password: String) async throws -> String {
-    let res = try await Core.call("wallet_create", ["net": net, "password": password])
+    let res = try await Core.call("wallet_create", ["net": net, "wallet": walletName, "password": password, "offline": offline])
     wallet = WalletInfo(res)
     // Le wallet est ouvert dès maintenant (écran de sauvegarde) : le délai d'inactivité repart d'ici.
     lastActivity = Date()
@@ -462,14 +667,26 @@ final class AppModel: ObservableObject {
 
   func restore(mnemonic: String, password: String, height: Int) async throws {
     let res = try await Core.call(
-      "wallet_restore", ["net": net, "password": password, "mnemonic": mnemonic, "restore_height": height])
+      "wallet_restore", ["net": net, "wallet": walletName, "password": password, "mnemonic": mnemonic, "restore_height": height])
     wallet = WalletInfo(res)
     enrollTouchID(password)
     enter()
   }
 
   func unlock(password: String, enroll: Bool = true) async throws {
-    wallet = WalletInfo(try await Core.call("wallet_open", ["net": net, "password": password]))
+    guard !switching else { return }
+    let (target, name) = (net, walletName)
+    watchTask?.cancel()
+    watchTask = nil
+    let info = WalletInfo(try await Core.call("wallet_open", ["net": target, "wallet": name, "password": password]))
+    // Le réseau ou le wallet a changé pendant l'ouverture : ce wallet n'est pas celui affiché.
+    guard target == net, name == walletName, info.net == net, !switching else {
+      _ = try? await Core.call("wallet_close")
+      throw CoreError(message: t("Le réseau a changé, réessayez.", "The network changed, try again."))
+    }
+    wallet = info
+    watching = false
+    watchReceived = "0"
     if enroll { enrollTouchID(password) }
     enter()
   }
@@ -479,17 +696,26 @@ final class AppModel: ObservableObject {
     phase = .ready
     syncStart = wallet.scannedHeight
     lastActivity = Date()
-    startSyncLoop()
-    Task { await refreshLists() }
+    rememberMiningAddress()
+    if !offline { startSyncLoop() }
+    Task {
+      await refreshLists()
+      walletNames = (try? await Core.call("wallet_list", ["net": net])["wallets"] as? [String]) ?? walletNames
+    }
   }
 
   /// Un wallet est ouvert dans le moteur : écran principal, ou sauvegarde de la phrase secrète
   /// juste après la création (les 25 mots sont alors à l'écran).
   private var walletOpen: Bool { phase == .ready || (phase == .onboarding && !wallet.address.isEmpty) }
 
-  func lock() async {
+  func lock(keepWatching: Bool = true) async {
+    // Déjà verrouillé avec la synchro qui continue (mise en veille de l'écran, par exemple) :
+    // rien à fermer, et surtout pas la synchro.
+    if phase == .locked, watching, keepWatching { return }
     syncTask?.cancel()
     syncTask = nil
+    // Synchro verrouillée : seulement depuis l'écran principal, en ligne, si elle est activée.
+    let watch = keepWatching && syncWhileLocked && !offline && phase == .ready
     // L'écran se verrouille d'abord : rien ne reste affiché pendant que le moteur ferme le wallet.
     // Vaut aussi pour l'écran de sauvegarde : sans cela, la phrase secrète restait affichée après
     // la mise en veille de l'écran ou le verrouillage de la session.
@@ -497,10 +723,16 @@ final class AppModel: ObservableObject {
     wallet = WalletInfo()
     history = []
     addresses = []
+    contacts = []
     syncing = false
     NSPasteboard.general.clearContents()
     // Interrompt la synchronisation en cours et efface les clés de la mémoire.
-    _ = try? await Core.call("wallet_close")
+    _ = try? await Core.call("wallet_close", ["watch": watch])
+    watchTask?.cancel()
+    watchTask = nil
+    watching = watch
+    watchReceived = "0"
+    if watch { startWatchLoop() }
   }
 
   func refreshLists() async {
@@ -508,8 +740,9 @@ final class AppModel: ObservableObject {
       history = list.map(TxEntry.init)
     }
     if let list = try? await Core.callAny("addresses") as? [[String: Any]] {
-      addresses = list.map { ($0["index"] as? Int ?? 0, $0["address"] as? String ?? "") }
+      addresses = list.map { AddressEntry(index: $0["index"] as? Int ?? 0, address: $0["address"] as? String ?? "", label: $0["label"] as? String) }
     }
+    if let list = try? await Core.callAny("contacts") { contacts = Contact.list(list) }
   }
 
   func newSubaddress() async {
@@ -540,7 +773,7 @@ final class AppModel: ObservableObject {
   /// des allers-retours fixes, de petits lots rendraient le scan plus lent encore.
   private var syncBatch = 100
 
-  private func startSyncLoop() {
+  func startSyncLoop() {
     syncTask?.cancel()
     syncRate = 0
     syncBatch = 100
@@ -552,14 +785,20 @@ final class AppModel: ObservableObject {
           self.syncing = true
           let before = self.wallet.scannedHeight
           let started = Date()
-          let res = try await Core.call("sync", ["max_blocks": self.syncBatch])
+          let res = try await Core.call("sync", ["max_blocks": self.syncBatch, "pow": self.powCheck])
           if Task.isCancelled { return }
+          self.syncFailures = 0
           done = res["done"] as? Bool ?? true
           self.nodeHeight = res["tip"] as? Int ?? self.nodeHeight
           if let w = res["wallet"] as? [String: Any] { self.wallet = WalletInfo(w) }
           self.recordSyncSample(blocks: self.wallet.scannedHeight - before, seconds: Date().timeIntervalSince(started))
           self.syncError = nil
           if done || (res["new_outputs"] as? Int ?? 0) > 0 { await self.refreshLists() }
+          // Paiement reçu : annoncé seulement près du sommet de la chaîne, pas pendant le
+          // rattrapage de l'historique.
+          if let received = res["received"] as? String, received != "0", self.syncRemaining < 30 {
+            self.notify(t("Paiement reçu", "Payment received"), "+\(amt(received)) XMR")
+          }
         } catch {
           if Task.isCancelled { return }
           // Le moteur a fermé le wallet de lui-même (erreur interne rattrapée) : l'écran suit.
@@ -569,6 +808,12 @@ final class AppModel: ObservableObject {
           }
           self.syncError = error.localizedDescription
           done = true
+          // Le nœud ne répond plus : au troisième échec d'affilée, on passe au suivant.
+          self.syncFailures += 1
+          if self.syncFailures >= 3, self.nodeCandidates.count > 1 {
+            self.syncFailures = 0
+            try? await self.connectNode(after: self.nodeURL)
+          }
         }
         if done {
           self.syncing = false
@@ -589,11 +834,9 @@ final class AppModel: ObservableObject {
 
   // MARK: Envoi
 
-  func prepareSend(dest: String, amount: String, priority: String) async throws -> Prepared {
-    let r = try await Core.call("send_prepare", ["dest": dest, "amount": amount, "priority": priority])
-    return Prepared(
-      dest: r["dest"] as? String ?? "", amount: r["amount"] as? String ?? "", fee: r["fee"] as? String ?? "",
-      total: r["total"] as? String ?? "")
+  func prepareSend(dests: [Dest], priority: String) async throws -> Prepared {
+    let list = dests.map { ["dest": $0.dest, "amount": $0.amount] }
+    return Prepared(try await Core.call("send_prepare", ["dests": list, "priority": priority]))
   }
 
   /// Signe et diffuse. `password` : retapé, ou sorti de Touch ID par `passwordFromTouchID`.
@@ -609,7 +852,7 @@ final class AppModel: ObservableObject {
   /// Demande l'empreinte pour une action sensible et renvoie le mot de passe (nil : annulé).
   func passwordFromTouchID(reason: String) async throws -> String? {
     do {
-      return try await Biometrics.unlock(dir: dataDir, net: net, reason: reason).password
+      return try await Biometrics.unlock(dir: dataDir, net: bioKey, reason: reason).password
     } catch Biometrics.Failure.cancelled {
       return nil
     } catch {
@@ -643,7 +886,8 @@ final class AppModel: ObservableObject {
   func startMiner() async {
     do {
       if usesP2Pool { try await startP2Pool() }
-      let user = wallet.address.isEmpty ? "x" : wallet.address
+      // Wallet verrouillé : l'adresse retenue pour le minage au lancement, si elle existe.
+      let user = wallet.address.isEmpty ? (miningAddress.isEmpty ? "x" : miningAddress) : wallet.address
       let effective = effectiveProfile()
       miner = MinerStats(try await Core.call("miner_start", ["pool": pool, "user": user, "profile": effective]))
       appliedProfile = effective
@@ -660,7 +904,8 @@ final class AppModel: ObservableObject {
         "P2Pool n'existe que sur mainnet. Sur stagenet, indiquez un pool de test ci-dessous.",
         "P2Pool only exists on mainnet. On stagenet, enter a test pool below."))
     }
-    guard !wallet.address.isEmpty else {
+    let address = wallet.address.isEmpty ? miningAddress : wallet.address
+    guard !address.isEmpty else {
       throw CoreError(message: t(
         "Déverrouillez le portefeuille : P2Pool verse les gains à son adresse principale.",
         "Unlock the wallet: P2Pool pays to its main address."))
@@ -668,7 +913,7 @@ final class AppModel: ObservableObject {
     guard let binary = Bundle.main.url(forAuxiliaryExecutable: "p2pool") else {
       throw CoreError(message: t("P2Pool est absent de l'app.", "P2Pool is missing from the app."))
     }
-    try await Core.call("p2pool_start", ["binary": binary.path, "wallet": wallet.address])
+    try await Core.call("p2pool_start", ["binary": binary.path, "wallet": address])
     p2pool = P2PoolStats(["running": true, "status": "syncing"])
   }
 
@@ -677,6 +922,9 @@ final class AppModel: ObservableObject {
     _ = try? await Core.call("p2pool_stop")
     miner = MinerStats()
     p2pool = P2PoolStats()
+    pauseReason = nil
+    hashHistory = []
+    lastShares = 0
   }
 
   private func startMinerLoop() {
@@ -686,16 +934,19 @@ final class AppModel: ObservableObject {
         try? await Task.sleep(for: .seconds(2))
         guard let self else { return }
         self.checkAutoLock()
+        self.minerTicks += 1
+        if self.fiat != "off", self.minerTicks % 300 == 0 { await self.refreshPrice() }
         guard self.miner.running else { continue }
-        // Sur batterie ou en surchauffe, on suspend plutôt que d'user la machine.
-        let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
-        let shouldPause = hot || (self.pauseOnBattery && Self.onBattery())
-        if shouldPause != self.miner.paused {
-          _ = try? await Core.call("miner_pause", ["paused": shouldPause])
+        // Batterie, chauffe, plage horaire, Mac utilisé : on suspend plutôt que d'user la machine.
+        let reason = self.pauseReasonNow()
+        self.pauseReason = reason
+        if (reason != nil) != self.miner.paused {
+          _ = try? await Core.call("miner_pause", ["paused": reason != nil])
         }
         await self.applyProfile()
         if let s = try? await Core.call("miner_stats") { self.miner = MinerStats(s) }
         if self.p2pool.running, let s = try? await Core.call("p2pool_stats") { self.p2pool = P2PoolStats(s) }
+        self.recordMiningTick()
       }
     }
   }

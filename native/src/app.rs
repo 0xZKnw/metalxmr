@@ -14,7 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroize::{Zeroize, Zeroizing};
 
 use monero_wallet::interface::prelude::*;
-use metalxmr_core::{format_xmr, parse_xmr, vault, MoneroDaemon, Net, PreparedSend, Wallet};
+use metalxmr_core::{format_xmr, parse_xmr, vault, MoneroDaemon, Net, NoPow, OfflineSend, PreparedSend, Wallet, Watcher};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +25,7 @@ use crate::{
   fetch,
   miner::{self, Miner, Profile},
   net::{self, Endpoint, NodeTransport, Tor},
-  randomx, socks,
+  pow, randomx, socks,
 };
 
 type Daemon = MoneroDaemon<NodeTransport>;
@@ -85,7 +85,24 @@ pub struct App {
   /// Incrémenté à chaque verrouillage : interrompt la synchronisation ou la préparation d'envoi
   /// en cours, pour que le wallet se ferme tout de suite même si le nœud ne répond plus.
   lock_epoch: tokio::sync::watch::Sender<u64>,
+  /// Synchronisation pendant le verrouillage (si l'utilisateur l'a activée), avec le coffre
+  /// auquel elle appartient. Ne détient que la clé de vue.
+  watcher: AsyncMutex<Option<(Watcher, PathBuf)>>,
+  /// Incrémenté au déverrouillage : interrompt la synchronisation verrouillée en cours.
+  watch_epoch: tokio::sync::watch::Sender<u64>,
+  /// Transaction relue pour une signature hors ligne, en attente du mot de passe.
+  offline: AsyncMutex<Option<OfflineSend>>,
+  /// Machines RandomX de la vérification des blocs, gardées d'un lot à l'autre.
+  pow_machines: Arc<pow::Machines>,
+  pow_seeds: Arc<Mutex<Vec<(u64, [u8; 32])>>>,
+  /// Client Tor réservé au cours XMR (circuits séparés de tout le reste).
+  tor_price: Mutex<Option<Tor>>,
 }
+
+/// Marge retirée à la hauteur estimée d'après l'horloge pour un wallet créé hors ligne : la
+/// formule surestime (jusqu'à 62 700 blocs sur stagenet), et partir trop haut cacherait des
+/// paiements. Le scan commence donc quelques mois trop tôt, sans autre effet.
+const OFFLINE_HEIGHT_MARGIN: u64 = 160_080;
 
 /// Verrou std qui survit à une panique survenue ailleurs : les états protégés ici (dossier,
 /// état de Tor, mineur) sont remplacés d'un bloc, jamais laissés à moitié modifiés.
@@ -125,6 +142,12 @@ fn app() -> &'static App {
     tor_updates: Mutex::new(None),
     download_progress: AtomicU64::new(0),
     lock_epoch: tokio::sync::watch::channel(0).0,
+    watcher: AsyncMutex::new(None),
+    watch_epoch: tokio::sync::watch::channel(0).0,
+    offline: AsyncMutex::new(None),
+    pow_machines: Arc::new(pow::Machines::default()),
+    pow_seeds: Arc::new(Mutex::new(Vec::new())),
+    tor_price: Mutex::new(None),
     }
   })
 }
@@ -135,8 +158,11 @@ fn app() -> &'static App {
 pub fn after_panic() {
   let app = app();
   app.lock_epoch.send_modify(|epoch| *epoch += 1);
+  app.watch_epoch.send_modify(|epoch| *epoch += 1);
   app.rt.block_on(async {
     *app.prepared.lock().await = None;
+    *app.offline.lock().await = None;
+    *app.watcher.lock().await = None;
     *app.wallet.lock().await = None;
   });
 }
@@ -156,6 +182,30 @@ fn parse_net(req: &Value) -> Result<Net, String> {
   }
 }
 
+/// Nom du wallet demandé (vide : le wallet par défaut du réseau). Il finit dans un nom de
+/// fichier : lettres minuscules, chiffres et tirets seulement.
+fn wallet_name(req: &Value) -> Result<&str, String> {
+  let name = req.get("wallet").and_then(Value::as_str).unwrap_or("");
+  let valid = name.len() <= 32 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+  if valid { Ok(name) } else { Err(t("nom de portefeuille invalide", "invalid wallet name").into()) }
+}
+
+fn unix_now() -> u64 {
+  std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Montant d'une requête : un nombre de XMR, ou « all » pour vider le solde disponible.
+fn parse_amount(text: &str) -> Result<Option<u64>, String> {
+  match text {
+    "all" => Ok(None),
+    a => Ok(Some(parse_xmr(a).map_err(|e| e.to_string())?)),
+  }
+}
+
+fn dests_json(dests: &[(String, u64)]) -> Value {
+  json!(dests.iter().map(|(dest, amount)| json!({ "dest": dest, "amount": format_xmr(*amount) })).collect::<Vec<_>>())
+}
+
 fn net_name(net: Net) -> &'static str {
   match net {
     Net::Mainnet => "mainnet",
@@ -169,8 +219,39 @@ impl App {
     locked(&self.data_dir).clone().ok_or_else(|| t("application non initialisée", "application not initialized").to_string())
   }
 
-  fn vault_path(&self, net: Net) -> Result<PathBuf, String> {
-    Ok(self.dir()?.join(format!("wallet-{}.vault", net_name(net))))
+  /// Coffre d'un wallet : `wallet-<réseau>.vault` par défaut, `wallet-<réseau>-<nom>.vault` pour
+  /// les wallets supplémentaires.
+  fn vault_path(&self, net: Net, name: &str) -> Result<PathBuf, String> {
+    let file = if name.is_empty() { format!("wallet-{}.vault", net_name(net)) } else { format!("wallet-{}-{name}.vault", net_name(net)) };
+    Ok(self.dir()?.join(file))
+  }
+
+  /// Noms des wallets présents pour ce réseau (« » : celui par défaut), triés.
+  fn wallet_names(&self, net: Net) -> Result<Vec<String>, String> {
+    let prefix = format!("wallet-{}", net_name(net));
+    let mut names: Vec<String> = std::fs::read_dir(self.dir()?)
+      .map_err(|e| e.to_string())?
+      .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+      .filter_map(|file| {
+        let rest = file.strip_prefix(&prefix)?.strip_suffix(".vault")?;
+        if rest.is_empty() { Some(String::new()) } else { rest.strip_prefix('-').map(str::to_owned) }
+      })
+      .collect();
+    names.sort();
+    Ok(names)
+  }
+
+  /// Vérificateur de preuve de travail pour le nœud connecté (voir `pow`).
+  async fn pow_checker(&self, net: Net) -> Result<pow::Checker, String> {
+    Ok(pow::Checker { net, daemon: self.daemon().await?, machines: self.pow_machines.clone(), seeds: self.pow_seeds.clone() })
+  }
+
+  fn tor_for_price(&self) -> Option<Tor> {
+    let mut slot = locked(&self.tor_price);
+    if slot.is_none() {
+      *slot = self.tor_isolated();
+    }
+    slot.clone()
   }
 
   fn tor(&self) -> Option<Tor> {
@@ -233,6 +314,7 @@ fn wallet_info(w: &Wallet) -> Value {
     "pending_out": format_xmr(b.pending_out),
     "scanned_height": w.scanned_height(),
     "restore_height": w.restore_height(),
+    "view_only": w.is_view_only(),
   })
 }
 
@@ -358,23 +440,141 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
 
     "download_progress" => Ok(json!({ "received": app.download_progress.load(Ordering::Relaxed) })),
 
-    "wallet_exists" => Ok(json!({ "exists": app.vault_path(parse_net(req)?)?.exists() })),
+    "wallet_exists" => Ok(json!({ "exists": app.vault_path(parse_net(req)?, wallet_name(req)?)?.exists() })),
 
-    "wallet_create" | "wallet_restore" => {
+    "wallet_list" => Ok(json!({ "wallets": app.wallet_names(parse_net(req)?)? })),
+
+    // Cours XMR, seulement si l'utilisateur l'a activé : une requête sans compte ni clé, par Tor,
+    // sur des circuits qui ne servent à rien d'autre. Elle ne contient ni adresse ni montant.
+    "price" => {
+      let tor = app.tor_for_price().ok_or(t("Tor n'est pas encore prêt", "Tor is not ready yet"))?;
+      let mut body = Vec::new();
+      let progress = AtomicU64::new(0);
+      let url = "https://api.kraken.com/0/public/Ticker?pair=XMRUSD,XMREUR";
+      fetch::get_from(&tor, url, &fetch::PRICE_HOSTS, "application/json", 1 << 16, fetch::Sink::Memory(&mut body), &progress).await?;
+      let reply: Value = serde_json::from_slice(&body).map_err(|_| t("cours illisible", "unreadable price").to_string())?;
+      // Dernier prix échangé ; borné pour qu'une réponse absurde n'affiche pas n'importe quoi.
+      let last = |pair: &str| {
+        reply["result"][pair]["c"][0].as_str().and_then(|p| p.parse::<f64>().ok()).filter(|p| p.is_finite() && *p > 0.0 && *p < 1e7)
+      };
+      match (last("XXMRZUSD"), last("XXMRZEUR")) {
+        (None, None) => Err(t("cours illisible", "unreadable price").into()),
+        (usd, eur) => Ok(json!({ "usd": usd, "eur": eur })),
+      }
+    }
+
+    // Difficulté et récompense courantes, pour estimer les gains du minage.
+    "network_info" => {
+      let daemon = app.daemon().await?;
+      let info: Value = serde_json::from_str(&daemon.json_rpc_call("get_info", None, 1 << 16).await.map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+      let last: Value =
+        serde_json::from_str(&daemon.json_rpc_call("get_last_block_header", None, 1 << 16).await.map_err(|e| e.to_string())?)
+          .map_err(|e| e.to_string())?;
+      Ok(json!({
+        "height": info["height"].as_u64().unwrap_or(0),
+        "difficulty": info["difficulty"].as_u64().unwrap_or(0),
+        "reward": format_xmr(last["block_header"]["reward"].as_u64().unwrap_or(0)),
+      }))
+    }
+
+    // Temps de réponse d'un nœud à travers Tor, sans changer le nœud connecté.
+    "node_ping" => {
+      let ep = Endpoint::parse(s(req, "url")?, 18081)?;
+      ep.check_confidential()?;
+      let tor = app.tor_isolated();
+      if !ep.is_local() && tor.is_none() {
+        return Err(t("Tor n'est pas encore prêt", "Tor is not ready yet").into());
+      }
+      let started = std::time::Instant::now();
+      let probe = async {
+        let daemon = MoneroDaemon::new(NodeTransport::new(tor, ep)).await.map_err(|e| e.to_string())?;
+        daemon.latest_block_number().await.map_err(|e| e.to_string())
+      };
+      let height = tokio::time::timeout(std::time::Duration::from_secs(45), probe)
+        .await
+        .map_err(|_| t("délai de connexion dépassé", "connection timed out").to_string())??;
+      Ok(json!({ "ms": started.elapsed().as_millis() as u64, "height": height + 1 }))
+    }
+
+    // Mesure le hashrate réel des trois profils sur ce Mac (dataset complet, ~25 s en tout).
+    "bench" => {
+      if locked(&app.miner).is_some() {
+        return Err(t("arrêtez le minage avant de lancer la mesure", "stop mining before running the benchmark").into());
+      }
+      let secs = req.get("secs").and_then(Value::as_f64).unwrap_or(4.0).clamp(1.0, 10.0);
+      let rates = tokio::task::spawn_blocking(move || {
+        let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let dataset = randomx::Dataset::build(b"MetalXMR benchmark", threads)?;
+        Ok::<_, String>(miner::benchmark_profiles(dataset, &[(Profile::Eco, secs), (Profile::Balanced, secs), (Profile::Max, secs)]))
+      })
+      .await
+      .map_err(|e| e.to_string())??;
+      Ok(json!({ "eco": rates[0], "balanced": rates[1], "max": rates[2] }))
+    }
+
+    // Synchronisation pendant le verrouillage : voir `Watcher`. Interrompue par un déverrouillage.
+    "watch_sync" => {
+      let mut cancel = app.watch_epoch.subscribe();
+      let mut guard = app.watcher.lock().await;
+      let Some((watcher, _)) = guard.as_mut() else { return Ok(json!({ "watching": false })) };
+      let blocks = app.blocks_daemon().await?;
+      let max = req.get("max_blocks").and_then(Value::as_u64).unwrap_or(100).clamp(1, 5000);
+      let check = req.get("pow").and_then(Value::as_bool).unwrap_or(true);
+      let net = watcher.net();
+      let progress = if check && pow::floor(net, watcher.scanned_height()).is_some() {
+        let checker = app.pow_checker(net).await?;
+        tokio::select! {
+          biased;
+          _ = cancel.changed() => return Ok(json!({ "watching": false })),
+          res = watcher.sync(&blocks, &checker, max) => res.map_err(|e| e.to_string())?,
+        }
+      } else {
+        tokio::select! {
+          biased;
+          _ = cancel.changed() => return Ok(json!({ "watching": false })),
+          res = watcher.sync(&blocks, &NoPow, max) => res.map_err(|e| e.to_string())?,
+        }
+      };
+      let (total_outputs, total_received) = watcher.found();
+      Ok(json!({
+        "watching": true, "scanned": progress.scanned, "tip": progress.tip, "done": progress.done,
+        "new_outputs": progress.new_outputs, "received": format_xmr(progress.received),
+        "total_outputs": total_outputs, "total_received": format_xmr(total_received),
+      }))
+    }
+
+    "wallet_create" | "wallet_restore" | "wallet_restore_view" => {
       let net = parse_net(req)?;
-      let path = app.vault_path(net)?;
+      let path = app.vault_path(net, wallet_name(req)?)?;
       if path.exists() {
-        return Err(t("un portefeuille existe déjà pour ce réseau", "a wallet already exists for this network").into());
+        return Err(t("ce portefeuille existe déjà", "this wallet already exists").into());
       }
       let password = s(req, "password")?;
       // Avant tout appel réseau (le cœur revérifie de toute façon).
       vault::check_new_password(password).map_err(|e| e.to_string())?;
       let wallet = if cmd == "wallet_create" {
-        // La hauteur actuelle évite de scanner toute la chaîne pour un wallet neuf. Elle vient du
-        // nœud : `create` la refuse si elle est dans le futur (voir `Net::max_plausible_height`).
-        let height = app.daemon().await?.latest_block_number().await.map_err(|e| e.to_string())? as u64;
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let now = unix_now();
+        let height = if req.get("offline").and_then(Value::as_bool).unwrap_or(false) {
+          // Machine sans réseau (signature hors ligne) : hauteur estimée d'après l'horloge, avec
+          // une large marge vers le bas.
+          net.max_plausible_height(now).saturating_sub(OFFLINE_HEIGHT_MARGIN)
+        } else {
+          // La hauteur actuelle évite de scanner toute la chaîne pour un wallet neuf. Elle vient
+          // du nœud : `create` la refuse si elle est dans le futur (`Net::max_plausible_height`).
+          app.daemon().await?.latest_block_number().await.map_err(|e| e.to_string())? as u64
+        };
         Wallet::create(net, password, height, now)
+      } else if cmd == "wallet_restore_view" {
+        // Lecture seule : le fichier exporté par un autre MetalXMR, ou l'adresse principale et la
+        // clé de vue secrète comme les donne le wallet officiel.
+        match req.get("file").and_then(Value::as_str) {
+          Some(file) => Wallet::restore_view_only_file(net, file, password),
+          None => {
+            let height = req.get("restore_height").and_then(Value::as_u64).unwrap_or(0);
+            Wallet::restore_view_only(net, s(req, "address")?, s(req, "view_key")?, password, height)
+          }
+        }
       } else {
         let height = req.get("restore_height").and_then(Value::as_u64).unwrap_or(0);
         Wallet::restore(net, s(req, "mnemonic")?, password, height)
@@ -383,22 +583,36 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       save(&wallet, &path)?;
       let mut info = wallet_info(&wallet);
       if cmd == "wallet_create" {
-        info["mnemonic"] = json!(wallet.mnemonic().as_str());
+        info["mnemonic"] = json!(wallet.mnemonic().map_err(|e| e.to_string())?.as_str());
       }
+      app.watch_epoch.send_modify(|epoch| *epoch += 1);
+      *app.watcher.lock().await = None;
       *app.wallet.lock().await = Some((wallet, path));
       Ok(info)
     }
 
     "wallet_open" => {
-      let path = app.vault_path(parse_net(req)?)?;
+      let path = app.vault_path(parse_net(req)?, wallet_name(req)?)?;
       let blob = std::fs::read(&path).map_err(|_| t("aucun portefeuille pour ce réseau", "no wallet for this network").to_string())?;
       let password = Zeroizing::new(s(req, "password")?.to_owned());
       // Argon2 prend ~100 ms et 64 Mio : hors du runtime d'E/S.
-      let wallet = tokio::task::spawn_blocking(move || Wallet::open(&password, &blob))
+      let mut wallet = tokio::task::spawn_blocking(move || Wallet::open(&password, &blob))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())?;
-      let info = wallet_info(&wallet);
+      // Ce qui a été lu pendant le verrouillage est rejoué dans le wallet, puis enregistré.
+      app.watch_epoch.send_modify(|epoch| *epoch += 1);
+      let mut absorbed = None;
+      if let Some((watcher, watched)) = app.watcher.lock().await.take() {
+        if watched == path {
+          absorbed = wallet.absorb(watcher);
+          if absorbed.is_some() {
+            save(&wallet, &path)?;
+          }
+        }
+      }
+      let mut info = wallet_info(&wallet);
+      info["absorbed"] = json!(absorbed);
       *app.wallet.lock().await = Some((wallet, path));
       Ok(info)
     }
@@ -408,8 +622,16 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       // attendrait la fin d'un appel au nœud, parfois plusieurs minutes à travers Tor.
       app.lock_epoch.send_modify(|epoch| *epoch += 1);
       *app.prepared.lock().await = None;
+      *app.offline.lock().await = None;
+      let mut wallet = app.wallet.lock().await;
+      // Synchro verrouillée (si demandée) : seule la clé de vue reste en mémoire.
+      let watch = req.get("watch").and_then(Value::as_bool).unwrap_or(false);
+      let watcher = wallet.as_ref().filter(|_| watch).map(|(w, path)| (w.watcher(), path.clone()));
+      app.watch_epoch.send_modify(|epoch| *epoch += 1);
+      *app.watcher.lock().await = watcher;
       // La destruction efface les clés et la clé du coffre de la mémoire.
-      *app.wallet.lock().await = None;
+      *wallet = None;
+      app.pow_machines.clear();
       Ok(json!({}))
     }
 
@@ -551,17 +773,31 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
       let before = wallet.scanned_height();
       // Interruptible : `sync` n'attend le réseau qu'avant de toucher à l'état, l'abandonner à un
       // point d'attente laisse donc le wallet intact.
-      let progress = tokio::select! {
-        biased;
-        _ = cancel.changed() => return Err(locked_message().into()),
-        res = wallet.sync(&daemon, max) => res.map_err(|e| e.to_string())?,
+      // Preuve de travail (mainnet) : vérifiée pour les blocs qui portent un paiement, sauf si
+      // l'utilisateur l'a désactivée.
+      let check = req.get("pow").and_then(Value::as_bool).unwrap_or(true);
+      let progress = if check && pow::floor(wallet.net(), wallet.scanned_height()).is_some() {
+        let checker = app.pow_checker(wallet.net()).await?;
+        tokio::select! {
+          biased;
+          _ = cancel.changed() => return Err(locked_message().into()),
+          res = wallet.sync_checked(&daemon, &checker, max) => res.map_err(|e| e.to_string())?,
+        }
+      } else {
+        tokio::select! {
+          biased;
+          _ = cancel.changed() => return Err(locked_message().into()),
+          res = wallet.sync(&daemon, max) => res.map_err(|e| e.to_string())?,
+        }
       };
       if wallet.scanned_height() != before {
         save(wallet, path)?;
       }
-      let mut out = json!(progress);
-      out["wallet"] = wallet_info(wallet);
-      Ok(out)
+      Ok(json!({
+        "scanned": progress.scanned, "tip": progress.tip, "done": progress.done,
+        "new_outputs": progress.new_outputs, "received": format_xmr(progress.received),
+        "wallet": wallet_info(wallet),
+      }))
     }
 
     "history" => Ok(json!(wallet
@@ -569,14 +805,108 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
       .into_iter()
       .map(|e| json!({
         "tx": e.tx, "amount": format_xmr(e.amount), "incoming": e.incoming,
-        "fee": e.fee.map(format_xmr), "dest": e.dest, "height": e.height, "time": e.time,
-        "confirmations": e.confirmations,
+        "fee": e.fee.map(format_xmr), "dest": e.dest, "dests": dests_json(&e.dests), "height": e.height, "time": e.time,
+        "confirmations": e.confirmations, "coinbase": e.coinbase, "subaddress": e.subaddress,
+        "label": e.subaddress.and_then(|i| wallet.label(i)), "note": e.note, "has_proof": e.has_proof,
       }))
       .collect::<Vec<_>>())),
 
     "addresses" => Ok(json!((0 ..= wallet.subaddress_count())
-      .map(|i| json!({ "index": i, "address": wallet.address(i) }))
+      .map(|i| json!({ "index": i, "address": wallet.address(i), "label": wallet.label(i) }))
       .collect::<Vec<_>>())),
+
+    "set_label" => {
+      let index = req.get("index").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok()).ok_or(t("index manquant", "missing index"))?;
+      wallet.set_label(index, s(req, "label")?).map_err(|e| e.to_string())?;
+      save(wallet, path)?;
+      Ok(json!({}))
+    }
+
+    "set_note" => {
+      wallet.set_note(s(req, "tx")?, s(req, "note")?).map_err(|e| e.to_string())?;
+      save(wallet, path)?;
+      Ok(json!({}))
+    }
+
+    "contacts" => Ok(json!(wallet.contacts())),
+
+    "contact_save" => {
+      wallet.save_contact(s(req, "name")?, s(req, "address")?).map_err(|e| e.to_string())?;
+      save(wallet, path)?;
+      Ok(json!(wallet.contacts()))
+    }
+
+    "contact_delete" => {
+      wallet.delete_contact(s(req, "address")?);
+      save(wallet, path)?;
+      Ok(json!(wallet.contacts()))
+    }
+
+    // Preuve de paiement d'un envoi fait par ce wallet (clé de transaction).
+    "tx_proof" => {
+      let tx = s(req, "tx")?;
+      let (tx_key, dests) = wallet.tx_proof(tx).ok_or(t(
+        "aucune preuve pour cette transaction (elle n'a pas été envoyée par ce portefeuille, ou l'a été avant cette version)",
+        "no proof for this transaction (it was not sent by this wallet, or was sent before this version)"
+      ))?;
+      Ok(json!({ "tx": tx, "tx_key": tx_key, "dests": dests_json(&dests) }))
+    }
+
+    // Fichier de lecture seule : il contient la clé de vue secrète, d'où le mot de passe.
+    "view_only_export" => {
+      check_password(wallet, s(req, "password")?)?;
+      Ok(json!({ "file": wallet.view_only_export().as_str() }))
+    }
+
+    // Signature hors ligne (voir `Wallet::offline_review`).
+    "unsigned_export" => {
+      let prepared = app.prepared.lock().await.take().ok_or(t("aucune transaction préparée", "no prepared transaction"))?;
+      Ok(json!({ "file": wallet.unsigned_export(&prepared) }))
+    }
+
+    "offline_review" => {
+      let review = wallet.offline_review(s(req, "file")?).map_err(|e| e.to_string())?;
+      let out = json!({
+        "dests": dests_json(&review.dests), "amount": format_xmr(review.amount), "fee": format_xmr(review.fee),
+        "total": format_xmr(review.amount.saturating_add(review.fee)), "change": format_xmr(review.change),
+      });
+      *app.offline.lock().await = Some(review);
+      Ok(out)
+    }
+
+    "offline_sign" => {
+      check_password(wallet, s(req, "password")?)?;
+      let review = app.offline.lock().await.take().ok_or(t("aucune transaction à signer", "no transaction to sign"))?;
+      let file = wallet.offline_sign(review).map_err(|e| e.to_string())?;
+      save(wallet, path)?;
+      Ok(json!({ "file": file }))
+    }
+
+    "offline_cancel" => {
+      *app.offline.lock().await = None;
+      Ok(json!({}))
+    }
+
+    "publish_signed" => {
+      let daemon = app.daemon().await?;
+      let txid = wallet.publish_signed(&daemon, s(req, "file")?).await.map_err(|e| e.to_string())?;
+      save(wallet, path)?;
+      Ok(json!({ "tx": txid, "wallet": wallet_info(wallet) }))
+    }
+
+    "export_outputs" => Ok(json!({ "file": wallet.export_outputs() })),
+
+    "key_images_for" => {
+      check_password(wallet, s(req, "password")?)?;
+      Ok(json!({ "file": wallet.key_images_for(s(req, "file")?).map_err(|e| e.to_string())? }))
+    }
+
+    "import_key_images" => {
+      let count = wallet.import_key_images(s(req, "file")?).map_err(|e| e.to_string())?;
+      *app.prepared.lock().await = None;
+      save(wallet, path)?;
+      Ok(json!({ "count": count, "wallet": wallet_info(wallet) }))
+    }
 
     "new_subaddress" => {
       let (index, address) = wallet.new_subaddress();
@@ -587,7 +917,7 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
     "mnemonic" => {
       // Afficher la phrase secrète exige de retaper le mot de passe.
       check_password(wallet, s(req, "password")?)?;
-      Ok(json!({ "mnemonic": wallet.mnemonic().as_str() }))
+      Ok(json!({ "mnemonic": wallet.mnemonic().map_err(|e| e.to_string())?.as_str() }))
     }
 
     "rescan" => {
@@ -610,9 +940,13 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
 
     "send_prepare" => {
       let daemon = app.daemon().await?;
-      let amount = match s(req, "amount")? {
-        "all" => None,
-        a => Some(parse_xmr(a).map_err(|e| e.to_string())?),
+      // Plusieurs destinataires (`dests`), ou un seul (`dest` et `amount`).
+      let dests: Vec<(String, Option<u64>)> = match req.get("dests").and_then(Value::as_array) {
+        Some(list) => list
+          .iter()
+          .map(|d| Ok((s(d, "dest")?.to_owned(), parse_amount(s(d, "amount")?)?)))
+          .collect::<Result<_, String>>()?,
+        None => vec![(s(req, "dest")?.to_owned(), parse_amount(s(req, "amount")?)?)],
       };
       let priority = match req.get("priority").and_then(Value::as_str).unwrap_or("normal") {
         "low" => FeePriority::Unimportant,
@@ -621,15 +955,16 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
         "urgent" => FeePriority::Priority,
         _ => return Err(t("priorité inconnue", "unknown priority").into()),
       };
-      let dest = s(req, "dest")?;
       let prepared = tokio::select! {
         biased;
         _ = cancel.changed() => return Err(locked_message().into()),
-        res = wallet.prepare_send(&daemon, dest, amount, priority) => res.map_err(|e| e.to_string())?,
+        res = wallet.prepare_send(&daemon, &dests, priority) => res.map_err(|e| e.to_string())?,
       };
       let out = json!({
-        "dest": prepared.dest, "amount": format_xmr(prepared.amount), "fee": format_xmr(prepared.fee),
+        "dest": prepared.dest(), "dests": dests_json(&prepared.dests),
+        "amount": format_xmr(prepared.amount), "fee": format_xmr(prepared.fee),
         "total": format_xmr(prepared.amount.saturating_add(prepared.fee)),
+        "view_only": wallet.is_view_only(),
       });
       *app.prepared.lock().await = Some(prepared);
       Ok(out)
@@ -722,7 +1057,7 @@ mod tests {
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(call(json!({ "cmd": "init", "data_dir": dir, "lang": "en" }))["ok"], true);
 
-    let mnemonic = metalxmr_core::Keys::generate().mnemonic();
+    let mnemonic = metalxmr_core::Keys::generate().mnemonic().unwrap();
     let restore = |password: &str| {
       call(json!({ "cmd": "wallet_restore", "net": "stagenet", "mnemonic": mnemonic.as_str(), "password": password, "restore_height": 100 }))
     };
@@ -760,6 +1095,49 @@ mod tests {
     assert_eq!(call(json!({ "cmd": "wallet_close" }))["ok"], true);
     let reopened = call(json!({ "cmd": "wallet_open", "net": "stagenet", "password": password }));
     assert_eq!(reopened["data"]["scanned_height"], 40);
+
+    // Libellés, notes et carnet d'adresses : enregistrés dans le coffre.
+    let sub = call(json!({ "cmd": "new_subaddress" }))["data"]["index"].clone();
+    assert_eq!(call(json!({ "cmd": "set_label", "index": sub, "label": "Boutique" }))["ok"], true);
+    assert_eq!(call(json!({ "cmd": "set_note", "tx": "ab".repeat(32), "note": "loyer" }))["ok"], true);
+    let friend = metalxmr_core::Keys::generate().address(metalxmr_core::Net::Stagenet, 0).to_string();
+    assert_eq!(call(json!({ "cmd": "contact_save", "name": "Zoé", "address": friend }))["data"][0]["name"], "Zoé");
+    assert_eq!(call(json!({ "cmd": "contact_save", "name": "x", "address": "pas une adresse" }))["ok"], false);
+    assert_eq!(call(json!({ "cmd": "addresses" }))["data"][1]["label"], "Boutique");
+    assert_eq!(call(json!({ "cmd": "tx_proof", "tx": "ab".repeat(32) }))["ok"], false);
+
+    // Lecture seule : l'export exige le mot de passe ; le fichier ouvre un second wallet, nommé,
+    // qui suit les mêmes adresses sans pouvoir signer ni montrer de phrase secrète.
+    assert_eq!(call(json!({ "cmd": "view_only_export", "password": "mauvais mot de passe" }))["code"], "bad_password");
+    let export = call(json!({ "cmd": "view_only_export", "password": password }))["data"]["file"].as_str().unwrap().to_owned();
+    let main_address = call(json!({ "cmd": "wallet_info" }))["data"]["address"].clone();
+    assert_eq!(call(json!({ "cmd": "wallet_restore_view", "net": "stagenet", "wallet": "../evil", "password": password, "file": export }))["ok"], false);
+    let watch = call(json!({ "cmd": "wallet_restore_view", "net": "stagenet", "wallet": "suivi", "password": password, "file": export }));
+    assert_eq!((&watch["data"]["view_only"], &watch["data"]["address"]), (&json!(true), &main_address));
+    assert_eq!(call(json!({ "cmd": "mnemonic", "password": password }))["ok"], false);
+    assert_eq!(call(json!({ "cmd": "offline_review", "file": "{}" }))["ok"], false);
+    assert_eq!(call(json!({ "cmd": "export_outputs" }))["ok"], true);
+    assert_eq!(call(json!({ "cmd": "wallet_list", "net": "stagenet" }))["data"]["wallets"], json!(["", "suivi"]));
+    assert!(dir.join("wallet-stagenet-suivi.vault").exists());
+
+    // Retour au wallet complet. Fermé avec la synchro verrouillée : la commande répond sans
+    // wallet ouvert (et bute ici sur l'absence de nœud), puis le déverrouillage la reprend.
+    assert_eq!(call(json!({ "cmd": "wallet_open", "net": "stagenet", "password": password }))["data"]["view_only"], false);
+    assert_eq!(call(json!({ "cmd": "contacts" }))["data"][0]["address"], friend.as_str());
+    assert_eq!(call(json!({ "cmd": "wallet_close", "watch": true }))["ok"], true);
+    assert_eq!(call(json!({ "cmd": "wallet_info" }))["code"], "locked");
+    let watching = call(json!({ "cmd": "watch_sync" }));
+    assert_eq!((&watching["ok"], &watching["code"]), (&json!(false), &Value::Null));
+    let resumed = call(json!({ "cmd": "wallet_open", "net": "stagenet", "password": password }));
+    assert_eq!((&resumed["data"]["absorbed"], &resumed["data"]["scanned_height"]), (&json!(0), &json!(40)));
+    // Sans synchro verrouillée, rien à reprendre.
+    assert_eq!(call(json!({ "cmd": "wallet_close" }))["ok"], true);
+    assert_eq!(call(json!({ "cmd": "watch_sync" }))["data"]["watching"], false);
+    assert_eq!(call(json!({ "cmd": "wallet_open", "net": "stagenet", "password": password }))["data"]["absorbed"], Value::Null);
+    // Wallet créé hors ligne : possible sans nœud, avec une hauteur de départ prudente.
+    let cold = call(json!({ "cmd": "wallet_create", "net": "stagenet", "wallet": "froid", "password": password, "offline": true }));
+    assert!(cold["data"]["restore_height"].as_u64().unwrap() > 2_000_000, "{cold}");
+    assert_eq!(call(json!({ "cmd": "wallet_open", "net": "stagenet", "password": password }))["ok"], true);
 
     // La phrase secrète aussi.
     assert_eq!(call(json!({ "cmd": "mnemonic", "password": "mauvais mot de passe" }))["code"], "bad_password");

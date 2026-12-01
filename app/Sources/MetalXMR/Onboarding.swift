@@ -2,7 +2,7 @@ import SwiftUI
 
 struct OnboardingView: View {
   @EnvironmentObject var model: AppModel
-  enum Step { case choose, create, backup(String), restore }
+  enum Step { case choose, create, backup(String), restore, viewOnly }
   @State private var step: Step = .choose
   @State private var password = ""
   @State private var confirm = ""
@@ -27,12 +27,38 @@ struct OnboardingView: View {
           options: [("stagenet", t("Stagenet (essai)", "Stagenet (test)")), ("mainnet", "Mainnet")]
         )
         .frame(width: 320)
+        if !model.walletName.isEmpty || model.walletNames.count > 1 {
+          HStack(spacing: 10) {
+            Text(t("Portefeuille : \(model.walletTitle(model.walletName))", "Wallet: \(model.walletTitle(model.walletName))"))
+              .font(.system(size: 13)).foregroundStyle(Theme.secondary)
+            // Retour à un wallet existant plutôt que d'en créer un nouveau.
+            ForEach(model.walletNames.filter { $0 != model.walletName }, id: \.self) { other in
+              Button(t("Ouvrir « \(model.walletTitle(other)) »", "Open “\(model.walletTitle(other))”")) { Task { await model.switchWallet(other) } }
+                .buttonStyle(.plain).font(.system(size: 13))
+            }
+          }
+        }
+        if model.offline {
+          Label(t("Hors ligne : la hauteur de départ est estimée d'après l'horloge de ce Mac.", "Offline: the starting height is estimated from this Mac's clock."), systemImage: "wifi.slash")
+            .font(.system(size: 13)).foregroundStyle(Theme.warn)
+        }
 
         switch step {
         case .choose: choose
         case .create: createForm
         case .backup(let words): backup(words)
         case .restore: restoreForm
+        case .viewOnly:
+          Card {
+            VStack(alignment: .leading, spacing: 14) {
+              Text(t("Lecture seule", "View-only")).font(.system(size: 20, weight: .medium))
+              Text(t("Suit le solde et les paiements reçus d'un portefeuille dont les clés restent sur une autre machine. Ne peut rien signer.", "Follows the balance and incoming payments of a wallet whose keys stay on another machine. Cannot sign anything."))
+                .caption()
+              passwordFields
+              ViewOnlyRestoreForm(password: $password, passwordValid: passwordValid) { password = ""; confirm = "" }
+              Button(t("Retour", "Back")) { step = .choose; error = nil }.buttonStyle(.pillSecondary)
+            }
+          }
         }
       }
       .padding(.horizontal, 22).padding(.bottom, 30)
@@ -46,6 +72,7 @@ struct OnboardingView: View {
     VStack(spacing: 12) {
       Button(t("Créer un portefeuille", "Create a wallet")) { step = .create }.buttonStyle(.pill)
       Button(t("Restaurer depuis 25 mots", "Restore from 25 words")) { step = .restore }.buttonStyle(.pillSecondary)
+      Button(t("Suivre en lecture seule", "Follow view-only")) { step = .viewOnly }.buttonStyle(.pillSecondary)
       Text(model.net == "mainnet"
         ? t("Mainnet : de vrais XMR. Commencez par un petit montant.", "Mainnet: real XMR. Start with a small amount.")
         : t("Stagenet : un réseau d'essai dont les XMR n'ont aucune valeur, idéal pour découvrir l'app.", "Stagenet: a test network whose XMR have no value, ideal for trying the app."))
@@ -157,7 +184,25 @@ struct UnlockView: View {
     VStack(spacing: 18) {
       Logo(size: 44)
       Text(t("Bon retour", "Welcome back")).font(.system(size: 32, weight: .semibold)).padding(.top, 6)
-      Text(model.net == "mainnet" ? "Wallet" : "Wallet · stagenet").font(.system(size: 17)).foregroundStyle(Theme.secondary)
+      Text([model.walletName.isEmpty ? "Wallet" : model.walletName, model.net == "mainnet" ? nil : "stagenet", model.offline ? t("hors ligne", "offline") : nil]
+        .compactMap { $0 }.joined(separator: " · "))
+        .font(.system(size: 17)).foregroundStyle(Theme.secondary)
+      if model.watching {
+        Label(
+          model.watchReceived == "0"
+            ? t("La synchronisation continue", "Sync continues in the background")
+            : t("Reçu pendant le verrouillage : \(amt(model.watchReceived)) XMR", "Received while locked: \(amt(model.watchReceived)) XMR"),
+          systemImage: "arrow.triangle.2.circlepath")
+          .font(.system(size: 13)).foregroundStyle(Theme.secondary)
+      }
+      if model.walletNames.count > 1 {
+        Menu(t("Autre portefeuille", "Another wallet")) {
+          ForEach(model.walletNames.filter { $0 != model.walletName }, id: \.self) { other in
+            Button(model.walletTitle(other)) { Task { await model.switchWallet(other) } }
+          }
+        }
+        .menuStyle(.borderlessButton).fixedSize().font(.system(size: 13))
+      }
 
       if usePassword {
         SecureField(t("Mot de passe", "Password"), text: $password)

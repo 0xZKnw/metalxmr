@@ -3,35 +3,68 @@ import SwiftUI
 
 // MARK: Recevoir
 
+/// QR code d'un texte (adresse ou lien de paiement).
+func qrImage(_ text: String) -> NSImage? {
+  guard !text.isEmpty else { return nil }
+  let filter = CIFilter.qrCodeGenerator()
+  filter.message = Data(text.utf8)
+  filter.correctionLevel = "M"
+  guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
+  let rep = NSCIImageRep(ciImage: output)
+  let image = NSImage(size: rep.size)
+  image.addRepresentation(rep)
+  return image
+}
+
+/// Montant saisi, au format du moteur : virgule française acceptée, rien d'autre que des chiffres.
+func cleanAmount(_ text: String) -> String {
+  text.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+}
+
 struct ReceiveView: View {
   @EnvironmentObject var model: AppModel
   @State private var selected = 0
   @State private var copied = false
+  @State private var label = ""
+  /// Montant demandé (optionnel) : il est inscrit dans le QR code et le lien de paiement.
+  @State private var requested = ""
 
-  private var current: String {
-    model.addresses.first { $0.index == selected }?.address ?? model.wallet.address
+  private var entry: AddressEntry? { model.addresses.first { $0.index == selected } }
+  private var current: String { entry?.address ?? model.wallet.address }
+
+  /// Lien `monero:` : l'adresse seule, ou avec le montant demandé.
+  private var uri: String {
+    let amount = cleanAmount(requested)
+    let valid = !amount.isEmpty && Double(amount) != nil
+    return MoneroURI(address: current, amount: valid ? amount : nil, note: nil).text
+  }
+
+  private func title(_ item: AddressEntry) -> String {
+    if let label = item.label { return label }
+    return item.index == 0 ? t("Principale", "Primary") : t("n° \(item.index)", "#\(item.index)")
   }
 
   var body: some View {
     HStack(alignment: .top, spacing: 18) {
       GlowCard {
-        VStack(spacing: 16) {
-          if let image = qr(current) {
+        VStack(spacing: 14) {
+          if let image = qrImage(uri) {
             Image(nsImage: image).interpolation(.none).resizable().frame(width: 220, height: 220)
               .padding(14).background(.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
           }
-          Text(selected == 0 ? t("Adresse principale", "Primary address") : t("Sous-adresse n° \(selected)", "Subaddress #\(selected)"))
+          Text(entry?.label ?? (selected == 0 ? t("Adresse principale", "Primary address") : t("Sous-adresse n° \(selected)", "Subaddress #\(selected)")))
             .font(.system(size: 15, weight: .medium))
           Text(current)
             .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondary)
             .multilineTextAlignment(.center).textSelection(.enabled)
             .fixedSize(horizontal: false, vertical: true)
-          Button(copied ? t("Adresse copiée", "Address copied") : t("Copier l'adresse", "Copy address")) {
-            copyToClipboard(current)
-            copied = true
-            Task { try? await Task.sleep(for: .seconds(2)); copied = false }
+          TextField(t("Montant demandé (optionnel)", "Requested amount (optional)"), text: $requested).field()
+          HStack(spacing: 10) {
+            Button(copied ? t("Copié", "Copied") : t("Copier l'adresse", "Copy address")) { copy(current) }
+              .buttonStyle(.pillSmallPrimary)
+            Button(t("Copier le lien", "Copy link")) { copy(uri) }.buttonStyle(.pillSmall)
+              .help(t("Lien monero: avec le montant, à coller dans un autre portefeuille", "monero: link with the amount, to paste into another wallet"))
           }
-          .buttonStyle(.pill)
         }
         .frame(maxWidth: .infinity)
       }
@@ -52,13 +85,13 @@ struct ReceiveView: View {
               .buttonStyle(.pillSmall)
             }
             .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 6)
-            ForEach(model.addresses, id: \.index) { item in
+            ForEach(model.addresses) { item in
               Button { selected = item.index } label: {
                 HStack(spacing: 12) {
                   Image(systemName: selected == item.index ? "checkmark.circle.fill" : "circle")
                     .foregroundStyle(selected == item.index ? Color.white : Theme.tertiary)
-                  Text(item.index == 0 ? t("Principale", "Primary") : t("n° \(item.index)", "#\(item.index)")).font(.system(size: 14, weight: .medium))
-                    .frame(width: 84, alignment: .leading)
+                  Text(title(item)).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                    .frame(width: 130, alignment: .leading)
                   Text(item.address).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondary)
                     .lineLimit(1).truncationMode(.middle)
                   Spacer(minLength: 0)
@@ -71,31 +104,45 @@ struct ReceiveView: View {
             }
           }
         }
+        Card {
+          VStack(alignment: .leading, spacing: 10) {
+            Text(t("Libellé de cette adresse", "Label for this address")).font(.system(size: 15, weight: .medium))
+            HStack(spacing: 10) {
+              TextField(t("Par exemple : boutique, salaire, Alice", "For example: shop, salary, Alice"), text: $label).field()
+                .onSubmit { Task { await model.setLabel(index: selected, label: label) } }
+              Button(t("Enregistrer", "Save")) { Task { await model.setLabel(index: selected, label: label) } }
+                .buttonStyle(.pillSmall).disabled(label == (entry?.label ?? ""))
+            }
+            Text(t("Le libellé reste dans le coffre chiffré de ce Mac : il n'est jamais envoyé. Il apparaît à côté des paiements reçus sur cette adresse.", "The label stays in this Mac's encrypted vault: it is never sent anywhere. It shows next to payments received on this address."))
+              .caption()
+          }
+        }
         Text(t("Donnez une sous-adresse différente à chaque payeur : ils ne peuvent ni les relier entre elles, ni remonter à votre adresse principale.", "Give each payer a different subaddress: they can neither link them together nor trace them back to your primary address."))
           .caption().padding(.horizontal, 8)
       }
     }
+    .onAppear { label = entry?.label ?? "" }
+    .onChange(of: selected) { _, _ in label = entry?.label ?? "" }
   }
 
-  private func qr(_ text: String) -> NSImage? {
-    guard !text.isEmpty else { return nil }
-    let filter = CIFilter.qrCodeGenerator()
-    filter.message = Data("monero:\(text)".utf8)
-    filter.correctionLevel = "M"
-    guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
-    let rep = NSCIImageRep(ciImage: output)
-    let image = NSImage(size: rep.size)
-    image.addRepresentation(rep)
-    return image
+  private func copy(_ text: String) {
+    copyToClipboard(text)
+    copied = true
+    Task { try? await Task.sleep(for: .seconds(2)); copied = false }
   }
 }
 
 // MARK: Envoyer
 
+struct Recipient: Identifiable {
+  let id = UUID()
+  var dest = ""
+  var amount = ""
+}
+
 struct SendView: View {
   @EnvironmentObject var model: AppModel
-  @State private var dest = ""
-  @State private var amount = ""
+  @State private var recipients = [Recipient()]
   @State private var priority = "normal"
   @State private var busy = false
   @State private var error: String?
@@ -104,8 +151,11 @@ struct SendView: View {
   /// Mot de passe retapé pour signer (quand Touch ID n'est pas utilisé).
   @State private var sendPassword = ""
   @State private var askPassword = false
+  /// Lecture seule : le fichier à signer a été enregistré.
+  @State private var exported = false
 
   private var signWithTouchID: Bool { model.touchIDReady && !askPassword }
+  private var complete: Bool { recipients.allSatisfy { !$0.dest.isEmpty && !$0.amount.isEmpty } }
 
   var body: some View {
     HStack(alignment: .top, spacing: 18) {
@@ -132,6 +182,7 @@ struct SendView: View {
             }
           }
         }
+        if model.wallet.viewOnly { signedImport }
         Text(t("Une transaction Monero est irréversible. Vérifiez l'adresse caractère par caractère : un logiciel malveillant peut remplacer une adresse copiée.", "Monero transactions cannot be reversed. Check the address character by character: malware can swap a copied address."))
           .caption().padding(.horizontal, 8)
       }
@@ -142,19 +193,57 @@ struct SendView: View {
   private var form: some View {
     Card {
       VStack(alignment: .leading, spacing: 14) {
-        Text("Destinataire").font(.system(size: 13)).foregroundStyle(Theme.secondary)
-        TextField(t("Adresse Monero", "Monero address"), text: $dest, axis: .vertical)
-          .lineLimit(2 ... 4).font(.system(size: 13, design: .monospaced)).field()
+        ForEach($recipients) { $recipient in
+          VStack(alignment: .leading, spacing: 8) {
+            HStack {
+              Text(recipients.count > 1 ? t("Destinataire \((recipients.firstIndex { $0.id == recipient.id } ?? 0) + 1)", "Recipient \((recipients.firstIndex { $0.id == recipient.id } ?? 0) + 1)") : t("Destinataire", "Recipient"))
+                .font(.system(size: 13)).foregroundStyle(Theme.secondary)
+              if let name = model.contactName(recipient.dest) {
+                Text(name).font(.system(size: 13, weight: .medium))
+              }
+              Spacer()
+              if !model.contacts.isEmpty {
+                Menu(t("Carnet", "Contacts")) {
+                  ForEach(model.contacts) { contact in
+                    Button(contact.name) { recipient.dest = contact.address }
+                  }
+                }
+                .menuStyle(.borderlessButton).fixedSize().font(.system(size: 12))
+              }
+              if recipients.count > 1 {
+                Button { recipients.removeAll { $0.id == recipient.id } } label: { Image(systemName: "minus.circle") }
+                  .buttonStyle(.plain).foregroundStyle(Theme.secondary)
+                  .help(t("Retirer ce destinataire", "Remove this recipient"))
+              }
+            }
+            TextField(t("Adresse Monero ou lien monero:", "Monero address or monero: link"), text: $recipient.dest, axis: .vertical)
+              .lineLimit(2 ... 4).font(.system(size: 13, design: .monospaced)).field()
+              .onChange(of: recipient.dest) { _, new in
+                // Un lien de paiement collé : l'adresse et le montant sont repris.
+                guard let uri = MoneroURI.parse(new) else { return }
+                recipient.dest = uri.address
+                if let amount = uri.amount, recipient.amount.isEmpty { recipient.amount = amount }
+              }
+            HStack(spacing: 10) {
+              TextField(t("Montant en XMR", "Amount in XMR"), text: $recipient.amount).field()
+              if recipients.count == 1 {
+                Button(t("Tout", "All")) { recipient.amount = t("tout", "all") }.buttonStyle(.pillSmall)
+                  .help(t("Envoie tout le solde disponible, frais déduits", "Sends the whole available balance, minus the fee"))
+              }
+            }
+            if let fiat = model.fiatText(cleanAmount(recipient.amount)) {
+              Text(fiat).font(.system(size: 12)).foregroundStyle(Theme.tertiary)
+            }
+          }
+        }
         HStack {
-          Text(t("Montant", "Amount")).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+          Button { recipients.append(Recipient()) } label: { Label(t("Ajouter un destinataire", "Add a recipient"), systemImage: "plus") }
+            .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+            .disabled(recipients.count >= 15)
           Spacer()
           Text(t("Disponible : \(amt(model.wallet.unlocked)) XMR", "Available: \(amt(model.wallet.unlocked)) XMR")).font(.system(size: 12)).foregroundStyle(Theme.tertiary)
         }
-        HStack(spacing: 10) {
-          TextField(t("0,0", "0.0"), text: $amount).field()
-          Button(t("Tout", "All")) { amount = "tout" }.buttonStyle(.pillSmall)
-        }
-        Text("Frais de réseau").font(.system(size: 13)).foregroundStyle(Theme.secondary)
+        Text(t("Frais de réseau", "Network fee")).font(.system(size: 13)).foregroundStyle(Theme.secondary)
         Segments(selection: $priority, options: [("low", t("Lent", "Slow")), ("normal", "Normal"), ("high", t("Rapide", "Fast")), ("urgent", "Urgent")])
         if prepared == nil { ErrorText(text: error) }
         HStack {
@@ -162,7 +251,7 @@ struct SendView: View {
           Button(busy && prepared == nil ? t("Préparation…", "Preparing…") : t("Continuer", "Continue")) { Task { await prepare() } }
             .buttonStyle(.pillSmallPrimary)
             .keyboardShortcut(.defaultAction)
-            .disabled(busy || prepared != nil || dest.isEmpty || amount.isEmpty)
+            .disabled(busy || prepared != nil || !complete)
         }
       }
       .disabled(prepared != nil)
@@ -174,12 +263,25 @@ struct SendView: View {
       VStack(alignment: .leading, spacing: 14) {
         Text(t("Vous envoyez", "You are sending")).font(.system(size: 13)).foregroundStyle(Theme.secondary)
         AmountText(amount: p.amount, size: 34)
-        line(t("Destinataire", "Recipient"), p.dest, mono: true)
+        if let fiat = model.fiatText(p.amount) { Text(fiat).font(.system(size: 13)).foregroundStyle(Theme.tertiary) }
+        ForEach(Array(p.dests.enumerated()), id: \.offset) { _, d in
+          VStack(alignment: .leading, spacing: 3) {
+            Text((model.contactName(d.dest) ?? t("Destinataire", "Recipient")) + (p.dests.count > 1 ? " · \(amt(d.amount)) XMR" : ""))
+              .font(.system(size: 13)).foregroundStyle(Theme.secondary)
+            Text(d.dest).font(.system(size: 13, design: .monospaced)).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+          }
+        }
         line(t("Frais de réseau", "Network fee"), "\(amt(p.fee)) XMR")
         Divider().overlay(Color.white.opacity(0.1))
         line(t("Total débité", "Total debited"), "\(amt(p.total)) XMR")
-        // Signer exige l'empreinte ou le mot de passe : un Mac laissé déverrouillé ne suffit pas.
-        if signWithTouchID {
+        if p.viewOnly {
+          // Lecture seule : la transaction part se faire signer sur la machine hors ligne.
+          Button(exported ? t("Fichier enregistré", "File saved") : t("Enregistrer le fichier à signer", "Save the file to sign")) { Task { await export() } }
+            .buttonStyle(.pill).disabled(busy)
+          Text(t("Ce portefeuille est en lecture seule. Portez ce fichier sur la machine qui détient les clés (écran « Hors ligne »), signez-le, puis rapportez ici la transaction signée.", "This wallet is view-only. Take this file to the machine that holds the keys (“Offline” screen), sign it there, then bring the signed transaction back here."))
+            .caption()
+        } else if signWithTouchID {
+          // Signer exige l'empreinte ou le mot de passe : un Mac laissé déverrouillé ne suffit pas.
           Button { Task { await commit() } } label: {
             Label(busy ? t("Envoi…", "Sending…") : t("Confirmer avec Touch ID", "Confirm with Touch ID"), systemImage: "touchid")
           }
@@ -192,9 +294,9 @@ struct SendView: View {
             .buttonStyle(.pill).disabled(busy || sendPassword.isEmpty)
         }
         ErrorText(text: error)
-        Button(t("Annuler", "Cancel")) {
+        Button(exported ? t("Terminer", "Done") : t("Annuler", "Cancel")) {
           prepared = nil
-          sendPassword = ""; askPassword = false; error = nil
+          sendPassword = ""; askPassword = false; error = nil; exported = false
           Task { await model.cancelSend() }
         }
         .buttonStyle(.pillSecondary).disabled(busy)
@@ -202,10 +304,22 @@ struct SendView: View {
     }
   }
 
-  private func line(_ label: String, _ value: String, mono: Bool = false) -> some View {
+  /// Lecture seule : diffusion de la transaction revenue signée de la machine hors ligne.
+  private var signedImport: some View {
+    Card {
+      VStack(alignment: .leading, spacing: 10) {
+        Text(t("Transaction signée hors ligne", "Transaction signed offline")).font(.system(size: 15, weight: .medium))
+        Button(t("Importer et diffuser…", "Import and broadcast…")) { Task { await publish() } }.buttonStyle(.pillSmall).disabled(busy)
+        Text(t("Choisissez le fichier produit par la machine hors ligne : la transaction est envoyée au réseau via Tor.", "Choose the file produced by the offline machine: the transaction is sent to the network through Tor."))
+          .caption()
+      }
+    }
+  }
+
+  private func line(_ label: String, _ value: String) -> some View {
     VStack(alignment: .leading, spacing: 3) {
       Text(label).font(.system(size: 13)).foregroundStyle(Theme.secondary)
-      Text(value).font(mono ? .system(size: 13, design: .monospaced) : .system(size: 16, weight: .medium))
+      Text(value).font(.system(size: 16, weight: .medium))
         .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
     }
   }
@@ -214,13 +328,47 @@ struct SendView: View {
     busy = true
     defer { busy = false }
     sentTx = nil
+    exported = false
     // Accepte la virgule française ; « tout » vide le solde disponible.
-    let cleaned = amount.trimmingCharacters(in: .whitespaces).lowercased().replacingOccurrences(of: ",", with: ".")
-    let value = (cleaned == "tout" || cleaned == "all") ? "all" : cleaned
+    let dests = recipients.map { r -> Dest in
+      let cleaned = cleanAmount(r.amount).lowercased()
+      let value = (cleaned == "tout" || cleaned == "all") ? "all" : cleaned
+      return Dest(dest: r.dest.trimmingCharacters(in: .whitespacesAndNewlines), amount: value)
+    }
     do {
-      prepared = try await model.prepareSend(
-        dest: dest.trimmingCharacters(in: .whitespacesAndNewlines), amount: value, priority: priority)
+      prepared = try await model.prepareSend(dests: dests, priority: priority)
       error = nil
+    } catch { self.error = error.localizedDescription }
+  }
+
+  private func export() async {
+    busy = true
+    defer { busy = false }
+    do {
+      let file = try await model.unsignedExport()
+      if Files.save(file, name: "metalxmr-unsigned.json") {
+        exported = true
+        error = nil
+      } else {
+        // Enregistrement annulé : la préparation a été consommée, il faut la refaire.
+        prepared = nil
+        error = t("Fichier non enregistré : recommencez la préparation.", "File not saved: prepare the transaction again.")
+      }
+    } catch {
+      self.error = error.localizedDescription
+      prepared = nil
+    }
+  }
+
+  private func publish() async {
+    guard let file = Files.open() else { return }
+    busy = true
+    defer { busy = false }
+    do {
+      sentTx = try await model.publishSigned(file: file)
+      prepared = nil
+      recipients = [Recipient()]
+      error = nil; exported = false
     } catch { self.error = error.localizedDescription }
   }
 
@@ -243,7 +391,8 @@ struct SendView: View {
       }
       sentTx = try await model.commitSend(password: password)
       prepared = nil
-      dest = ""; amount = ""; error = nil; askPassword = false
+      recipients = [Recipient()]
+      error = nil; askPassword = false
     } catch {
       self.error = error.localizedDescription
       // Mauvais mot de passe : la transaction préparée reste valable, on peut réessayer.
@@ -289,6 +438,7 @@ struct MiningView: View {
       if model.usesP2Pool && model.p2pool.running {
         P2PoolCard()
       }
+      MiningStatsCard()
 
       HStack(alignment: .top, spacing: 18) {
         Card {
@@ -312,6 +462,10 @@ struct MiningView: View {
             Text(t("Le minage se suspend aussi de lui-même si le Mac surchauffe.", "Mining also pauses by itself if the Mac overheats.")).caption()
           }
         }
+        MiningScheduleCard()
+      }
+      HStack(alignment: .top, spacing: 18) {
+        BenchCard()
         Card {
           VStack(alignment: .leading, spacing: 12) {
             Text("Pool").font(.system(size: 15, weight: .medium))
@@ -403,9 +557,6 @@ struct P2PoolCard: View {
 
 struct SettingsView: View {
   @EnvironmentObject var model: AppModel
-  @State private var node = ""
-  @State private var nodeError: String?
-  @State private var nodeBusy = false
   @State private var password = ""
   @State private var words: [String] = []
   @State private var seedError: String?
@@ -413,18 +564,10 @@ struct SettingsView: View {
   var body: some View {
     HStack(alignment: .top, spacing: 18) {
       VStack(spacing: 18) {
+        NodesCard()
         Card {
           VStack(alignment: .leading, spacing: 12) {
-            Text(t("Nœud Monero", "Monero node")).font(.system(size: 15, weight: .medium))
-            Text(model.nodeURL).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondary).textSelection(.enabled)
-            HStack(spacing: 10) {
-              TextField(t("http://….onion:18081 ou https://…", "http://….onion:18081 or https://…"), text: $node).field()
-              Button(nodeBusy ? "…" : t("Utiliser", "Use")) { Task { await useNode() } }.buttonStyle(.pillSmall).disabled(nodeBusy)
-            }
-            ErrorText(text: nodeError)
-            Text(t("Le nœud ne voit jamais vos clés ni vos montants, et Tor lui cache votre adresse IP. Champ vide : nœuds publics par défaut. Les connexions en clair hors .onion sont refusées.", "The node never sees your keys or amounts, and Tor hides your IP address from it. Empty field: default public nodes. Cleartext connections outside .onion are refused."))
-              .caption()
-            Divider().overlay(Color.white.opacity(0.08))
+            Text(t("Synchronisation", "Sync")).font(.system(size: 15, weight: .medium))
             Toggle(isOn: $model.fastSync) {
               Text(t("Synchronisation rapide (sans Tor)", "Fast sync (without Tor)")).font(.system(size: 14))
             }
@@ -476,6 +619,9 @@ struct SettingsView: View {
         }
       }
       VStack(spacing: 18) {
+      WalletsCard()
+      PrivacyCard()
+      if !model.wallet.viewOnly {
       Card {
         VStack(alignment: .leading, spacing: 12) {
           Text(t("Phrase secrète", "Secret phrase")).font(.system(size: 15, weight: .medium))
@@ -491,11 +637,11 @@ struct SettingsView: View {
             .caption()
         }
       }
+      }
       RescanCard()
-      UpdatesCard()
+      if !model.offline { UpdatesCard() }
       }
     }
-    .onAppear { node = model.customNode }
     .onDisappear { words = [] }
   }
 
@@ -513,20 +659,6 @@ struct SettingsView: View {
     return t(
       "Le mot de passe est chiffré par une clé du Secure Enclave que seule votre empreinte débloque. Ajouter ou retirer une empreinte désactive Touch ID jusqu'au prochain mot de passe. Ne posez le doigt que sur une demande que vous avez vous-même déclenchée dans MetalXMR : un autre programme peut afficher la même.",
       "Your password is encrypted with a Secure Enclave key that only your fingerprint unlocks. Adding or removing a fingerprint turns Touch ID off until you next enter your password. Only touch the sensor for a request you triggered yourself in MetalXMR: another program can show the same one.")
-  }
-
-  private func useNode() async {
-    nodeBusy = true
-    defer { nodeBusy = false }
-    let previous = model.customNode
-    model.customNode = node.trimmingCharacters(in: .whitespacesAndNewlines)
-    do {
-      try await model.connectNode()
-      nodeError = nil
-    } catch {
-      nodeError = error.localizedDescription
-      model.customNode = previous
-    }
   }
 
   private func reveal() async {

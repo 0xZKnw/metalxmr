@@ -5,6 +5,7 @@ pub mod fetch;
 pub mod miner;
 pub mod net;
 pub mod p2pool;
+pub mod pow;
 pub mod randomx;
 pub mod socks;
 
