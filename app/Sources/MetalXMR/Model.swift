@@ -218,6 +218,17 @@ final class AppModel: ObservableObject {
     }
   }
 
+  let updater = Updater()
+
+  /// Verrouille, arrête le mineur, lance l'installeur puis quitte : il relancera la nouvelle version.
+  func installUpdate() async {
+    if miner.running { await stopMiner() }
+    await lock()
+    guard await updater.beginInstallation() else { return }
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2) { Darwin.exit(EXIT_SUCCESS) }
+    NSApplication.shared.terminate(nil)
+  }
+
   private var syncTask: Task<Void, Never>?
   private var minerTask: Task<Void, Never>?
   private var lastActivity = Date()
@@ -245,6 +256,7 @@ final class AppModel: ObservableObject {
       phase = .starting(t("Démarrage de Tor…", "Starting Tor…"))
       try await Core.call("tor_start")
       torReady = true
+      updater.startAutomaticCheck()
       phase = .starting(t("Connexion à un nœud Monero via Tor…", "Connecting to a Monero node through Tor…"))
       try await connectNode()
       let exists = try await Core.call("wallet_exists", ["net": net])["exists"] as? Bool ?? false

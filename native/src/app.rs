@@ -16,7 +16,10 @@ use zeroize::Zeroizing;
 use monero_wallet::interface::prelude::*;
 use metalxmr_core::{format_xmr, parse_xmr, MoneroDaemon, Net, PreparedSend, Wallet};
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use crate::{
+  fetch,
   miner::{self, Miner, Profile},
   net::{self, Endpoint, NodeTransport, Tor},
   randomx,
@@ -39,6 +42,8 @@ pub struct App {
   wallet: AsyncMutex<Option<(Wallet, PathBuf)>>,
   prepared: AsyncMutex<Option<PreparedSend>>,
   miner: Mutex<Option<Miner>>,
+  /// Octets reçus par le téléchargement de mise à jour en cours.
+  download_progress: AtomicU64,
 }
 
 fn app() -> &'static App {
@@ -56,6 +61,7 @@ fn app() -> &'static App {
     wallet: AsyncMutex::new(None),
     prepared: AsyncMutex::new(None),
     miner: Mutex::new(None),
+    download_progress: AtomicU64::new(0),
   })
 }
 
@@ -204,6 +210,28 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
         }
       }
     }
+
+    // Mises à jour : lecture de l'API GitHub (JSON) et téléchargement, toujours via Tor.
+    "http_get" => {
+      let tor = app.tor().ok_or(t("Tor n'est pas encore prêt", "Tor is not ready yet"))?;
+      let mut body = Vec::new();
+      let accept = req.get("accept").and_then(Value::as_str).unwrap_or("application/vnd.github+json");
+      let progress = AtomicU64::new(0);
+      fetch::get(&tor, s(req, "url")?, accept, 16 << 20, fetch::Sink::Memory(&mut body), &progress).await?;
+      Ok(json!({ "body": String::from_utf8_lossy(&body) }))
+    }
+
+    "download" => {
+      let tor = app.tor().ok_or(t("Tor n'est pas encore prêt", "Tor is not ready yet"))?;
+      let size = req.get("size").and_then(Value::as_u64).ok_or(t("taille manquante", "missing size"))?;
+      app.download_progress.store(0, Ordering::Relaxed);
+      let dest = PathBuf::from(s(req, "dest")?);
+      fetch::get(&tor, s(req, "url")?, "application/octet-stream", size, fetch::Sink::File(&dest), &app.download_progress)
+        .await?;
+      Ok(json!({ "received": app.download_progress.load(Ordering::Relaxed) }))
+    }
+
+    "download_progress" => Ok(json!({ "received": app.download_progress.load(Ordering::Relaxed) })),
 
     "wallet_exists" => Ok(json!({ "exists": app.vault_path(parse_net(req)?)?.exists() })),
 

@@ -62,12 +62,26 @@ End-to-end test on stagenet through Tor:
 cargo run --release -p metalxmr-native --example e2e /tmp/metalxmr-e2e
 ```
 
+## Releases and updates
+
+Releases are published on GitHub by `scripts/release.sh` (version from `VERSION`, notes from
+`docs/releases/v<version>.md`). Each release ships a DMG, its `.sha256` and a `.sig`: an Ed25519
+signature of the DMG's name and SHA-256, made with a key kept in the release machine's Keychain
+(public key in `scripts/release-public-key.txt`, embedded in the app).
+
+The app checks for updates once per launch, through Tor, downloads the newest release of its
+channel (stable or beta), verifies size, the SHA-256 published by GitHub and the signature, then
+offers **Restart and install**. A helper script swaps the bundle in place, keeps the previous
+version as `MetalXMR.app.metalxmr-backup` and relaunches; on any failure the old version is
+restored. Log: `~/Library/Logs/MetalXMR/updater.log`.
+
 ## Status and roadmap
 
 - [x] Wallet core, encrypted vault, Tor transport, stagenet sync
 - [x] RandomX miner, profiles, battery and thermal pauses
 - [x] English / French interface
 - [x] Touch ID unlock (Secure Enclave)
+- [x] Automatic updates (signed, through Tor)
 - [ ] Send and receive verified end to end with real stagenet funds
 - [ ] Bundle and manage P2Pool from the app
 - [ ] Browser extension UI

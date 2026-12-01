@@ -351,6 +351,7 @@ struct SettingsView: View {
           }
         }
       }
+      VStack(spacing: 18) {
       Card {
         VStack(alignment: .leading, spacing: 12) {
           Text(t("Phrase secrète", "Secret phrase")).font(.system(size: 15, weight: .medium))
@@ -365,6 +366,8 @@ struct SettingsView: View {
           Text(t("À n'afficher que dans un lieu privé. La fenêtre est exclue des captures d'écran tant que les mots sont visibles.", "Only show it somewhere private. The window is excluded from screenshots while the words are visible."))
             .caption()
         }
+      }
+      UpdatesCard()
       }
     }
     .onAppear { node = model.customNode }
@@ -408,5 +411,104 @@ struct SettingsView: View {
       seedError = nil
     } catch { seedError = error.localizedDescription }
     password = ""
+  }
+}
+
+
+// MARK: Mises à jour
+
+struct UpdatesCard: View {
+  @EnvironmentObject var model: AppModel
+  @EnvironmentObject var updater: Updater
+
+  var body: some View {
+    Card {
+      VStack(alignment: .leading, spacing: 12) {
+        HStack {
+          Text(t("Mises à jour", "Updates")).font(.system(size: 15, weight: .medium))
+          Spacer()
+          Text("v\(updater.currentVersion) (\(updater.currentBuild))").font(.system(size: 12).monospacedDigit())
+            .foregroundStyle(Theme.tertiary)
+        }
+        HStack(spacing: 10) {
+          statusIcon
+          VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 14, weight: .medium))
+            if let detail { Text(detail).caption() }
+          }
+        }
+        if case .downloading(_, let fraction) = updater.state {
+          ProgressView(value: fraction).tint(.white)
+        }
+        if let release = updater.state.release, !release.notes.isEmpty {
+          VStack(alignment: .leading, spacing: 6) {
+            Text(t("Nouveautés de \(release.tag)", "What's new in \(release.tag)"))
+              .font(.system(size: 13, weight: .medium))
+            Text((try? AttributedString(markdown: release.notes, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(release.notes))
+              .font(.system(size: 13)).foregroundStyle(Theme.secondary)
+              .fixedSize(horizontal: false, vertical: true)
+              .textSelection(.enabled)
+          }
+          .padding(12)
+          .background(Color.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        HStack(spacing: 10) {
+          if case .ready = updater.state {
+            Button(t("Redémarrer et installer", "Restart and install")) { Task { await model.installUpdate() } }
+              .buttonStyle(.pillSmallPrimary)
+          } else {
+            Button(t("Rechercher", "Check now")) { updater.check() }
+              .buttonStyle(.pillSmall)
+              .disabled(updater.state.isBusy || !model.torReady)
+          }
+          if let release = updater.state.release {
+            Button(t("Voir la release", "View release")) { NSWorkspace.shared.open(release.pageURL) }
+              .buttonStyle(.pillSmall)
+          }
+          Spacer()
+        }
+        Segments(
+          selection: $updater.channel, options: [(.stable, t("Stable", "Stable")), (.beta, t("Bêta", "Beta"))],
+          disabled: updater.state.isBusy)
+        Text(t(
+          "Vérifiées au lancement, via Tor. Chaque mise à jour est contrôlée (SHA-256 et signature du développeur) avant d'être installée ; la version précédente est gardée en secours.",
+          "Checked at launch, through Tor. Every update is verified (SHA-256 and developer signature) before it is installed; the previous version is kept as a backup."))
+          .caption()
+      }
+    }
+  }
+
+  @ViewBuilder private var statusIcon: some View {
+    switch updater.state {
+    case .checking, .downloading, .verifying, .installing: ProgressView().controlSize(.small)
+    case .ready: Image(systemName: "arrow.down.circle.fill").foregroundStyle(Theme.good)
+    case .failed: Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.warn)
+    default: Image(systemName: "checkmark.circle").foregroundStyle(Theme.secondary)
+    }
+  }
+
+  private var title: String {
+    switch updater.state {
+    case .idle: return t("Pas encore vérifié", "Not checked yet")
+    case .checking: return t("Recherche…", "Checking…")
+    case .upToDate: return t("MetalXMR est à jour", "MetalXMR is up to date")
+    case .downloading(let r, _): return t("Téléchargement de la \(r.version)…", "Downloading \(r.version)…")
+    case .verifying(let r): return t("Vérification de la \(r.version)…", "Verifying \(r.version)…")
+    case .ready(let r, _): return t("Version \(r.version) prête", "Version \(r.version) ready")
+    case .installing: return t("Installation…", "Installing…")
+    case .failed: return t("Échec de la mise à jour", "Update failed")
+    }
+  }
+
+  private var detail: String? {
+    switch updater.state {
+    case .upToDate(let date):
+      return t("Vérifié à \(date.formatted(date: .omitted, time: .shortened))", "Checked at \(date.formatted(date: .omitted, time: .shortened))")
+    case .downloading(_, let f): return "\(Int(f * 100)) %"
+    case .verifying: return t("Contrôle du SHA-256 et de la signature", "Checking SHA-256 and signature")
+    case .ready: return t("Le portefeuille sera verrouillé pendant l'installation.", "The wallet will be locked during installation.")
+    case .failed(let message): return message
+    default: return nil
+    }
   }
 }

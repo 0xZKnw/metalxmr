@@ -8,6 +8,7 @@ struct MetalXMRApp: App {
     WindowGroup(Brand.name) {
       RootView()
         .environmentObject(model)
+        .environmentObject(model.updater)
         .frame(minWidth: 940, minHeight: 620)
         .preferredColorScheme(.dark)
         .tint(.white)
@@ -126,6 +127,7 @@ struct MainView: View {
 
 struct Sidebar: View {
   @EnvironmentObject var model: AppModel
+  @EnvironmentObject var updater: Updater
   @Binding var screen: Screen
 
   var body: some View {
@@ -158,6 +160,24 @@ struct Sidebar: View {
 
       Spacer()
 
+      if updater.hasUpdate {
+        Button { screen = .settings } label: {
+          HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill").foregroundStyle(Theme.good)
+            VStack(alignment: .leading, spacing: 1) {
+              Text(t("Mise à jour", "Update")).font(.system(size: 13, weight: .medium))
+              Text(updateDetail).font(.system(size: 11)).foregroundStyle(Theme.secondary)
+            }
+            Spacer(minLength: 0)
+          }
+          .padding(10)
+          .background(Theme.good.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .padding(.bottom, 10)
+      }
+
       VStack(alignment: .leading, spacing: 9) {
         statusLine(icon: "shield.lefthalf.filled", text: t("Tor actif", "Tor active"), tint: Theme.good)
         if let error = model.syncError {
@@ -184,6 +204,14 @@ struct Sidebar: View {
     .frame(width: 216)
     .background(Color.black.opacity(0.28))
     .overlay(alignment: .trailing) { Rectangle().fill(Color.white.opacity(0.05)).frame(width: 1) }
+  }
+
+  private var updateDetail: String {
+    switch updater.state {
+    case .ready(let r, _): return t("\(r.version) prête à installer", "\(r.version) ready to install")
+    case .downloading(let r, let f): return "\(r.version) · \(Int(f * 100)) %"
+    default: return updater.state.release?.version ?? ""
+    }
   }
 
   private func statusLine(icon: String, text: String, tint: Color) -> some View {
