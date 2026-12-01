@@ -486,7 +486,7 @@ final class AppModel: ObservableObject {
     // quelques secondes. Le coffre est écrit de façon atomique, et la sortie du processus efface
     // de toute façon les clés de la mémoire. L'installeur, lui, abandonne au bout de 30 s.
     await waitAtMost(seconds: 4) { [self] in
-      if miner.running { await stopMiner() }
+      if miner.running || p2pool.running { await stopMiner() }
       await lock()
     }
     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { Darwin.exit(EXIT_SUCCESS) }

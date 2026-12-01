@@ -183,7 +183,7 @@ impl P2Pool {
     matches!(self.child.try_wait(), Ok(None)) && process_has_tcp_peer(self.child.id() as i32, STRATUM_PORT, client_port)
   }
 
-  /// Arrêt propre (SIGTERM), puis forcé au bout de 5 s.
+  /// Arrêt propre (SIGTERM), puis forcé après `STOP_GRACE`.
   pub fn stop(mut self) {
     self.shutdown();
   }
@@ -191,7 +191,7 @@ impl P2Pool {
   fn shutdown(&mut self) {
     if matches!(self.child.try_wait(), Ok(None)) {
       terminate(self.child.id() as i32);
-      let deadline = Instant::now() + Duration::from_secs(5);
+      let deadline = Instant::now() + STOP_GRACE;
       while Instant::now() < deadline && matches!(self.child.try_wait(), Ok(None)) {
         std::thread::sleep(Duration::from_millis(50));
       }
@@ -215,8 +215,14 @@ fn terminate(pid: i32) {
   }
 }
 
+/// Délai laissé à P2Pool pour s'arrêter de lui-même avant SIGKILL. Court : l'app qui quitte
+/// n'attend pas plus de 2 s, et un P2Pool dont le pont Tor a disparu ignore SIGTERM. Il ne perd
+/// qu'un cache de sidechain, qu'il retélécharge.
+const STOP_GRACE: Duration = Duration::from_millis(1500);
+
 /// P2Pool laissé par une session précédente (app tuée) : arrêté s'il s'agit bien de P2Pool.
-fn stop_orphan(dir: &Path) {
+/// Appelé au lancement de l'app et avant chaque démarrage de P2Pool.
+pub fn stop_orphan(dir: &Path) {
   let pid_file = dir.join("p2pool.pid");
   let Some(pid) = fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<i32>().ok()) else {
     return;
@@ -226,7 +232,8 @@ fn stop_orphan(dir: &Path) {
     return;
   }
   terminate(pid);
-  for _ in 0 .. 100 {
+  let deadline = Instant::now() + STOP_GRACE;
+  while Instant::now() < deadline {
     if !process_is_p2pool(pid) {
       return;
     }

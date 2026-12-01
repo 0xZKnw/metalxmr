@@ -429,6 +429,10 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       let dir = PathBuf::from(s(req, "data_dir")?);
       std::fs::create_dir_all(&dir).map_err(|e| format!("{} {e}", t("dossier de données :", "data folder:")))?;
       let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+      // Un P2Pool resté d'une session précédente (app tuée, mise à jour) tournerait dans le vide,
+      // un cœur à 100 % : on l'arrête dès le lancement, pas seulement au prochain minage mainnet.
+      let orphan = dir.join("p2pool");
+      let _ = tokio::task::spawn_blocking(move || p2pool::stop_orphan(&orphan)).await;
       *locked(&app.data_dir) = Some(dir);
       let (p, e) = miner::cores();
       Ok(json!({ "version": env!("CARGO_PKG_VERSION"), "cores_p": p, "cores_e": e, "cpu": randomx::describe_flags() }))
