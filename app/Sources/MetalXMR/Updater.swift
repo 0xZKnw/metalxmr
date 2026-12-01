@@ -421,12 +421,16 @@ final class Updater: ObservableObject {
       .appendingPathComponent("Logs/MetalXMR")
     try FileManager.default.createDirectory(at: logRoot, withIntermediateDirectories: true)
     let helper = helperRoot.appendingPathComponent("install-\(UUID().uuidString).zsh")
-    try installerScript.write(to: helper, atomically: true, encoding: .utf8)
-    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helper.path)
-    _ = try run("/bin/zsh", ["-n", helper.path])
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: helperRoot.path)
+    // Créé d'emblée en 0700 (jamais lisible ni modifiable par un autre compte, même un instant).
+    guard FileManager.default.createFile(
+      atPath: helper.path, contents: Data(installerScript.utf8), attributes: [.posixPermissions: 0o700])
+    else { throw UpdateError.command(helper.path) }
+    _ = try run("/bin/zsh", ["-f", "-n", helper.path])
 
+    // `-f` : zsh ne lit aucun fichier de démarrage (~/.zshenv…), qui pourrait modifier le script.
     try spawnDetached([
-      "/bin/zsh", helper.path, String(ProcessInfo.processInfo.processIdentifier), source.path, currentApp.path,
+      "/bin/zsh", "-f", helper.path, String(ProcessInfo.processInfo.processIdentifier), source.path, currentApp.path,
       mount.path, logRoot.appendingPathComponent("updater.log").path, release.version, String(release.build),
     ])
     detach = false

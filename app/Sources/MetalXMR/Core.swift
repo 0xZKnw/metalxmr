@@ -24,8 +24,12 @@ enum Core {
       queue.async {
         let response: Data? = body.withUnsafeBytes { raw -> Data? in
           // Chaîne C terminée par un octet nul.
-          var bytes = [UInt8](raw)
+          var bytes = [UInt8]()
+          bytes.reserveCapacity(raw.count + 1)
+          bytes.append(contentsOf: raw)
           bytes.append(0)
+          // La requête peut contenir le mot de passe ou la phrase secrète : copie effacée après usage.
+          defer { bytes.withUnsafeMutableBytes { _ = memset_s($0.baseAddress, $0.count, 0, $0.count) } }
           return bytes.withUnsafeBufferPointer { buffer -> Data? in
             let pointer = UnsafeRawPointer(buffer.baseAddress!).assumingMemoryBound(to: CChar.self)
             guard let out = metalxmr_call(pointer) else { return nil }

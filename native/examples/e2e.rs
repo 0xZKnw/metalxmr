@@ -38,6 +38,9 @@ fn main() {
       break;
     }
   }
+  // La phrase secrète exige le bon mot de passe, vérifié contre le coffre ouvert.
+  assert!(!call(json!({ "cmd": "mnemonic", "password": "mauvais mot de passe" }))["ok"].as_bool().unwrap());
+  assert!(call(json!({ "cmd": "mnemonic", "password": password }))["ok"].as_bool().unwrap());
   call(json!({ "cmd": "new_subaddress" }));
   call(json!({ "cmd": "history" }));
   call(json!({ "cmd": "wallet_close" }));
