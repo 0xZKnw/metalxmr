@@ -138,6 +138,9 @@ struct Share {
 struct Slot {
   job: Option<Arc<Job>>,
   stop: bool,
+  /// Rôle de chaque thread : priorité de travail, ou `None` (en veille). Un changement de profil
+  /// réécrit ce plan sans recréer les threads ni le dataset.
+  layout: Vec<Option<Qos>>,
 }
 
 struct Shared {
@@ -162,10 +165,9 @@ fn worker(
   shared: Arc<Shared>,
   index: usize,
   count: usize,
-  qos: Qos,
   shares: mpsc::Sender<Share>,
 ) {
-  set_qos(qos);
+  let mut qos: Option<Qos> = None;
   let mut vm: Option<(Vm, *const Dataset)> = None;
   // Point de départ aléatoire dans la tranche de nonces du thread : deux instances du mineur sur
   // le même travail ne refont pas les mêmes hashes.
@@ -181,10 +183,14 @@ fn worker(
         if slot.stop {
           return;
         }
-        if !shared.paused.load(Ordering::Relaxed) {
-          if let Some(job) = slot.job.clone() {
-            break (job, shared.generation.load(Ordering::SeqCst));
+        let role = slot.layout.get(index).copied().flatten();
+        if let (false, Some(role), Some(job)) = (shared.paused.load(Ordering::Relaxed), role, slot.job.clone()) {
+          // Changement de profil : le thread adopte lui-même sa nouvelle priorité.
+          if qos != Some(role) {
+            set_qos(role);
+            qos = Some(role);
           }
+          break (job, shared.generation.load(Ordering::SeqCst));
         }
         // Sans travail, on libère la machine virtuelle : le dataset périmé peut être désalloué.
         drop(vm.take());
@@ -333,28 +339,33 @@ pub struct Miner {
   workers: Vec<JoinHandle<()>>,
   net_task: Option<tokio::task::JoinHandle<()>>,
   started: Instant,
-  threads: usize,
   pool: String,
 }
 
-fn spawn_workers(
-  shared: &Arc<Shared>,
-  groups: &[(usize, Qos)],
-  shares: &mpsc::Sender<Share>,
-) -> Vec<JoinHandle<()>> {
-  let plan: Vec<Qos> = groups.iter().flat_map(|(n, q)| std::iter::repeat(*q).take(*n)).collect();
-  let count = plan.len();
-  plan
-    .into_iter()
-    .enumerate()
-    .map(|(i, qos)| {
+/// Plan d'un profil sur `total` threads : les rôles de `plan`, puis des threads en veille.
+fn layout(groups: &[(usize, Qos)], total: usize) -> Vec<Option<Qos>> {
+  let mut roles: Vec<Option<Qos>> = groups.iter().flat_map(|(n, q)| std::iter::repeat(Some(*q)).take(*n)).collect();
+  roles.resize(total.max(roles.len()), None);
+  roles
+}
+
+/// Un thread par cœur, quel que soit le profil : passer de l'un à l'autre ne crée ni ne détruit
+/// rien. Leur rôle vient de `Slot::layout`, à écrire avant ou après le lancement.
+fn spawn_workers(shared: &Arc<Shared>, count: usize, shares: &mpsc::Sender<Share>) -> Vec<JoinHandle<()>> {
+  (0 .. count)
+    .map(|i| {
       let (shared, shares) = (shared.clone(), shares.clone());
       std::thread::Builder::new()
         .name(format!("metalxmr-miner-{i}"))
-        .spawn(move || worker(shared, i, count, qos, shares))
+        .spawn(move || worker(shared, i, count, shares))
         .expect("création d'un thread de minage")
     })
     .collect()
+}
+
+/// Nombre de threads au travail dans un plan.
+fn active(layout: &[Option<Qos>]) -> usize {
+  layout.iter().filter(|r| r.is_some()).count()
 }
 
 fn new_shared() -> Arc<Shared> {
@@ -371,9 +382,10 @@ impl Miner {
   /// Lance le minage. Doit être appelé dans un runtime tokio.
   pub fn start(tor: Option<Tor>, config: Config) -> Result<Miner, String> {
     config.pool.check_confidential()?;
-    let groups = plan(config.profile);
-    let threads = groups.iter().map(|g| g.0).sum();
+    let (p, e) = cores();
+    let total = (p + e).max(1);
     let shared = new_shared();
+    locked(&shared.slot).layout = layout(&plan(config.profile), total);
     let info = Arc::new(Mutex::new(Info {
       status: "connecting".into(),
       message: String::new(),
@@ -384,7 +396,7 @@ impl Miner {
       meter: Meter::default(),
     }));
     let (tx, rx) = mpsc::channel(SHARE_QUEUE);
-    let workers = spawn_workers(&shared, &groups, &tx);
+    let workers = spawn_workers(&shared, total, &tx);
     let pool = format!("{}:{}", config.pool.host, config.pool.port);
     let net_task = tokio::spawn(stratum_loop(tor, config, shared.clone(), info.clone(), rx));
     Ok(Miner {
@@ -393,9 +405,18 @@ impl Miner {
       workers,
       net_task: Some(net_task),
       started: Instant::now(),
-      threads,
       pool,
     })
+  }
+
+  /// Change de profil à chaud : mêmes threads, même dataset, même connexion au pool.
+  pub fn set_profile(&self, profile: Profile) {
+    let mut slot = locked(&self.shared.slot);
+    let total = slot.layout.len();
+    slot.layout = layout(&plan(profile), total);
+    // Les threads quittent leur boucle de hash, relisent leur rôle et changent de priorité.
+    self.shared.generation.fetch_add(1, Ordering::SeqCst);
+    self.shared.wake.notify_all();
   }
 
   pub fn set_paused(&self, paused: bool) {
@@ -414,7 +435,7 @@ impl Miner {
       paused,
       status: if paused { "paused".into() } else { info.status.clone() },
       message: info.message.clone(),
-      threads: self.threads,
+      threads: active(&locked(&self.shared.slot).layout),
       hashrate_10s: info.meter.rate(Duration::from_secs(10)),
       hashrate_60s: info.meter.rate(Duration::from_secs(60)),
       total_hashes: total,
@@ -635,16 +656,40 @@ async fn apply_job(
 
 /// Mesure le hashrate réel d'un profil pendant `secs` secondes (dataset fourni).
 pub fn benchmark(dataset: Arc<Dataset>, groups: &[(usize, Qos)], secs: f64) -> f64 {
+  let total = groups.iter().map(|g| g.0).sum::<usize>().max(1);
+  let steps = [(layout(groups, total), secs)];
+  benchmark_layouts(dataset, total, &steps)[0]
+}
+
+/// Enchaîne plusieurs profils sur les MÊMES threads (comme `Miner::set_profile`) et mesure le
+/// débit de chacun : vérifie la bascule à chaud, sans pool.
+pub fn benchmark_profiles(dataset: Arc<Dataset>, profiles: &[(Profile, f64)]) -> Vec<f64> {
+  let (p, e) = cores();
+  let total = (p + e).max(1);
+  let steps: Vec<_> = profiles.iter().map(|(profile, secs)| (layout(&plan(*profile), total), *secs)).collect();
+  benchmark_layouts(dataset, total, &steps)
+}
+
+fn benchmark_layouts(dataset: Arc<Dataset>, total: usize, steps: &[(Vec<Option<Qos>>, f64)]) -> Vec<f64> {
   let shared = new_shared();
   let (tx, _rx) = mpsc::channel(SHARE_QUEUE);
-  let workers = spawn_workers(&shared, groups, &tx);
+  let workers = spawn_workers(&shared, total, &tx);
   // Cible nulle : aucun hash n'est jamais « valide », on ne fait que compter.
   shared.publish(Some(Arc::new(Job { id: String::new(), blob: vec![0u8; 76], target: 0, dataset })));
-  // Laisse les machines virtuelles se créer avant de mesurer.
-  std::thread::sleep(Duration::from_millis(500));
-  let (t0, h0) = (Instant::now(), shared.hashes.load(Ordering::Relaxed));
-  std::thread::sleep(Duration::from_secs_f64(secs));
-  let rate = (shared.hashes.load(Ordering::Relaxed) - h0) as f64 / t0.elapsed().as_secs_f64();
+  let mut rates = vec![];
+  for (roles, secs) in steps {
+    {
+      let mut slot = locked(&shared.slot);
+      slot.layout = roles.clone();
+      shared.generation.fetch_add(1, Ordering::SeqCst);
+      shared.wake.notify_all();
+    }
+    // Laisse les machines virtuelles se créer et les priorités s'appliquer avant de mesurer.
+    std::thread::sleep(Duration::from_millis(500));
+    let (t0, h0) = (Instant::now(), shared.hashes.load(Ordering::Relaxed));
+    std::thread::sleep(Duration::from_secs_f64(*secs));
+    rates.push((shared.hashes.load(Ordering::Relaxed) - h0) as f64 / t0.elapsed().as_secs_f64());
+  }
   {
     let mut slot = locked(&shared.slot);
     slot.stop = true;
@@ -655,7 +700,7 @@ pub fn benchmark(dataset: Arc<Dataset>, groups: &[(usize, Qos)], secs: f64) -> f
   for w in workers {
     let _ = w.join();
   }
-  rate
+  rates
 }
 
 #[cfg(test)]
@@ -691,6 +736,18 @@ mod tests {
   fn pool_messages_are_tamed() {
     assert_eq!(pool_text("invalid\naddress\u{1b}[31m"), "invalidaddress[31m");
     assert_eq!(pool_text(&"x".repeat(5000)).len(), MAX_POOL_TEXT);
+  }
+
+  #[test]
+  fn layouts_keep_every_thread_and_park_the_rest() {
+    let eco = layout(&[(6, Qos::Background)], 10);
+    assert_eq!(eco.len(), 10);
+    assert_eq!(active(&eco), 6);
+    assert!(eco[.. 6].iter().all(|r| *r == Some(Qos::Background)) && eco[6 ..].iter().all(Option::is_none));
+    let max = layout(&[(10, Qos::High)], 10);
+    assert_eq!(active(&max), 10);
+    // Un plan plus grand que prévu n'est jamais tronqué.
+    assert_eq!(layout(&[(4, Qos::High)], 2).len(), 4);
   }
 
   #[test]

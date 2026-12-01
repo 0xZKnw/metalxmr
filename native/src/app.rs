@@ -447,6 +447,15 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       Ok(json!({ "paused": paused }))
     }
 
+    // Change le profil du mineur en cours, sans le redémarrer (profil Auto de l'app).
+    "miner_profile" => {
+      let profile = Profile::parse(s(req, "profile")?).ok_or(t("profil inconnu", "unknown profile"))?;
+      if let Some(m) = locked(&app.miner).as_ref() {
+        m.set_profile(profile);
+      }
+      Ok(json!({ "profile": s(req, "profile")? }))
+    }
+
     // Réservé aux tests : vérifie qu'une panique du moteur est rattrapée à la frontière C.
     #[cfg(test)]
     "test_panic" => panic!("panique de test"),

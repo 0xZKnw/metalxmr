@@ -295,9 +295,15 @@ struct MiningView: View {
           VStack(alignment: .leading, spacing: 14) {
             Text(t("Puissance", "Power")).font(.system(size: 15, weight: .medium))
             Segments(
-              selection: $model.profile, options: [("eco", t("Éco", "Eco")), ("balanced", t("Équilibré", "Balanced")), ("max", "Maximum")],
-              disabled: model.miner.running)
+              selection: $model.profile,
+              options: [("eco", t("Éco", "Eco")), ("balanced", t("Équilibré", "Balanced")), ("max", "Maximum"), ("auto", "Auto")])
             Text(profileHelp).caption()
+            if model.profile == "auto" {
+              HStack(spacing: 10) {
+                Text(t("Inactif :", "When idle:")).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+                Segments(selection: $model.boostProfile, options: [("balanced", t("Équilibré", "Balanced")), ("max", "Maximum")])
+              }
+            }
             Divider().overlay(Color.white.opacity(0.08))
             Toggle(isOn: $model.pauseOnBattery) {
               Text(t("Suspendre sur batterie", "Pause on battery")).font(.system(size: 14))
@@ -326,6 +332,11 @@ struct MiningView: View {
     switch model.profile {
     case "eco": t("\(model.cores.e) cœurs efficaces en tâche de fond. Silencieux, le Mac reste fluide. Environ 600 H/s sur un M5.", "\(model.cores.e) efficiency cores in the background. Quiet, the Mac stays smooth. About 600 H/s on an M5.")
     case "max": t("Les \(model.cores.p + model.cores.e) cœurs à fond : environ 4 100 H/s sur un M5, avec de la chauffe.", "All \(model.cores.p + model.cores.e) cores flat out: about 4,100 H/s on an M5, with some heat.")
+    case "auto":
+      (model.autoBoosting
+        ? t("En boost : le Mac est inactif depuis 3 min et branché. ", "Boosting: the Mac has been idle for 3 min and is plugged in. ")
+        : t("En Éco pour l'instant. ", "Eco for now. "))
+        + t("Éco tant que vous utilisez le Mac ; après 3 min sans clavier ni souris, sur secteur et sans surchauffe, passe au niveau choisi, puis revient en Éco dès que vous touchez le Mac.", "Eco while you use the Mac; after 3 min without keyboard or mouse, plugged in and not too hot, it steps up to the chosen level, and drops back to Eco as soon as you touch the Mac.")
     default: t("\(model.cores.p) cœurs performants : le meilleur compromis, environ 2 400 H/s sur un M5.", "\(model.cores.p) performance cores: the best trade-off, about 2,400 H/s on an M5.")
     }
   }

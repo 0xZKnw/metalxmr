@@ -176,9 +176,25 @@ final class AppModel: ObservableObject {
   @Published var pool: String = UserDefaults.standard.string(forKey: "pool") ?? "127.0.0.1:3333" {
     didSet { UserDefaults.standard.set(pool, forKey: "pool") }
   }
+  /// eco, balanced, max ou auto (Éco quand le Mac sert, `boostProfile` quand il est inactif).
+  /// Se change pendant le minage : le moteur bascule à chaud, sans redémarrer.
   @Published var profile: String = UserDefaults.standard.string(forKey: "profile") ?? "balanced" {
-    didSet { UserDefaults.standard.set(profile, forKey: "profile") }
+    didSet {
+      UserDefaults.standard.set(profile, forKey: "profile")
+      if miner.running { Task { await applyProfile() } }
+    }
   }
+  /// Profil Auto : niveau atteint quand le Mac est inactif (balanced ou max).
+  @Published var boostProfile: String = UserDefaults.standard.string(forKey: "boostProfile") ?? "max" {
+    didSet {
+      UserDefaults.standard.set(boostProfile, forKey: "boostProfile")
+      if miner.running { Task { await applyProfile() } }
+    }
+  }
+  /// Profil Auto : vrai pendant un boost (Mac inactif, sur secteur, pas trop chaud).
+  @Published private(set) var autoBoosting = false
+  /// Profil réellement appliqué au mineur (jamais « auto »).
+  private var appliedProfile = ""
   /// Synchro rapide : les blocs sont téléchargés en HTTPS direct, sans Tor (le reste passe
   /// toujours par Tor). Activée par défaut : ~250 blocs/s contre ~135 à travers Tor (mainnet,
   /// 5 nœuds en parallèle, 1er décembre 2026). Règle retenue : Tor par défaut seulement s'il
@@ -285,7 +301,9 @@ final class AppModel: ObservableObject {
     case "connecting": return t("Connexion au pool…", "Connecting to the pool…")
     case "dataset": return t("Préparation du dataset (~10 s)…", "Preparing the dataset (~10 s)…")
     case "mining":
-      return miner.height > 0 ? t("Minage · bloc \(miner.height)", "Mining · block \(miner.height)") : t("Minage", "Mining")
+      let base = miner.height > 0 ? t("Minage · bloc \(miner.height)", "Mining · block \(miner.height)") : t("Minage", "Mining")
+      guard profile == "auto" else { return base }
+      return base + (autoBoosting ? t(" · Auto, boost (Mac inactif)", " · Auto, boosting (Mac idle)") : t(" · Auto, Éco", " · Auto, Eco"))
     case "paused": return t("En pause (batterie ou chauffe)", "Paused (battery or heat)")
     case "retrying": return miner.message.isEmpty ? t("Reconnexion…", "Reconnecting…") : miner.message
     default: return t("À l'arrêt", "Stopped")
@@ -606,7 +624,9 @@ final class AppModel: ObservableObject {
     do {
       if usesP2Pool { try await startP2Pool() }
       let user = wallet.address.isEmpty ? "x" : wallet.address
-      miner = MinerStats(try await Core.call("miner_start", ["pool": pool, "user": user, "profile": profile]))
+      let effective = effectiveProfile()
+      miner = MinerStats(try await Core.call("miner_start", ["pool": pool, "user": user, "profile": effective]))
+      appliedProfile = effective
       minerError = nil
     } catch {
       minerError = error.localizedDescription
@@ -653,10 +673,42 @@ final class AppModel: ObservableObject {
         if shouldPause != self.miner.paused {
           _ = try? await Core.call("miner_pause", ["paused": shouldPause])
         }
+        await self.applyProfile()
         if let s = try? await Core.call("miner_stats") { self.miner = MinerStats(s) }
         if self.p2pool.running, let s = try? await Core.call("p2pool_stats") { self.p2pool = P2PoolStats(s) }
       }
     }
+  }
+
+  // MARK: Profil Auto
+
+  /// Inactivité avant le boost : assez long pour qu'une pause de lecture ne déclenche rien.
+  static let autoIdleDelay: TimeInterval = 180
+
+  /// Secondes depuis la dernière action au clavier, à la souris ou au trackpad.
+  static func idleSeconds() -> TimeInterval {
+    CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0)!)
+  }
+
+  /// Profil à appliquer maintenant. Auto : boost seulement si le Mac est inactif depuis
+  /// `autoIdleDelay`, sur secteur et pas déjà chaud ; Éco dès que l'utilisateur revient.
+  private func effectiveProfile() -> String {
+    guard profile == "auto" else {
+      autoBoosting = false
+      return profile
+    }
+    let cool = ProcessInfo.processInfo.thermalState.rawValue <= ProcessInfo.ThermalState.fair.rawValue
+    let boost = Self.idleSeconds() >= Self.autoIdleDelay && !Self.onBattery() && cool
+    autoBoosting = boost
+    return boost ? boostProfile : "eco"
+  }
+
+  /// Envoie au mineur le profil voulu s'il a changé (appelé toutes les 2 s pendant le minage).
+  private func applyProfile() async {
+    guard miner.running else { return }
+    let wanted = effectiveProfile()
+    guard wanted != appliedProfile else { return }
+    if (try? await Core.call("miner_profile", ["profile": wanted])) != nil { appliedProfile = wanted }
   }
 
   static func onBattery() -> Bool {
