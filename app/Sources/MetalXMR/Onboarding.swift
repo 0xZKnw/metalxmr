@@ -54,13 +54,20 @@ struct OnboardingView: View {
     .padding(.top, 20)
   }
 
-  private var passwordValid: Bool { password.count >= 8 && password == confirm }
+  /// Même règle que le moteur : 10 caractères, dont au moins 5 différents.
+  private var passwordValid: Bool { password.count >= 10 && Set(password).count >= 5 && password == confirm }
 
   @ViewBuilder private var passwordFields: some View {
-    SecureField(t("Mot de passe (8 caractères minimum)", "Password (8 characters minimum)"), text: $password).field()
+    SecureField(t("Mot de passe (10 caractères minimum)", "Password (10 characters minimum)"), text: $password).field()
     SecureField(t("Confirmer le mot de passe", "Confirm password"), text: $confirm).field()
-    Text(t("Il chiffre le portefeuille sur ce Mac. Il est impossible de le récupérer : seule la phrase de 25 mots restaure vos fonds.", "It encrypts the wallet on this Mac. It cannot be recovered: only the 25-word phrase restores your funds."))
+    Text(t("Il chiffre le portefeuille sur ce Mac : choisissez-le long, c'est la seule protection si le fichier est copié. Il est impossible de le récupérer : seule la phrase de 25 mots restaure vos fonds.", "It encrypts the wallet on this Mac: make it long, it is the only protection if the file is copied. It cannot be recovered: only the 25-word phrase restores your funds."))
       .caption()
+    if model.touchIDAvailable {
+      Toggle(isOn: $model.touchIDWanted) {
+        Text(t("Déverrouiller avec Touch ID", "Unlock with Touch ID")).font(.system(size: 14))
+      }
+      .toggleStyle(.switch).tint(Theme.good)
+    }
   }
 
   private var createForm: some View {

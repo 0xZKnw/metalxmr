@@ -5,7 +5,7 @@ use std::{
   collections::VecDeque,
   sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, MutexGuard, PoisonError,
   },
   thread::JoinHandle,
   time::{Duration, Instant},
@@ -30,6 +30,21 @@ const NONCE_OFFSET: usize = 39;
 const MAX_LINE: usize = 64 * 1024;
 /// Parts en attente d'envoi au pool.
 const SHARE_QUEUE: usize = 256;
+
+/// Longueur maximale d'un message du pool montré à l'utilisateur.
+const MAX_POOL_TEXT: usize = 120;
+
+/// Verrou std qui survit à la panique d'un autre thread : un thread de minage qui tombe ne doit
+/// pas entraîner les autres ni l'interface.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Texte venu du pool, rendu inoffensif avant affichage : une seule ligne, longueur bornée.
+/// Un pool hostile ne peut pas afficher un long message d'hameçonnage dans l'app.
+fn pool_text(text: &str) -> String {
+  text.chars().filter(|c| !c.is_control()).take(MAX_POOL_TEXT).collect()
+}
 
 /// Profil d'utilisation du processeur.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -136,7 +151,7 @@ struct Shared {
 
 impl Shared {
   fn publish(&self, job: Option<Arc<Job>>) {
-    let mut slot = self.slot.lock().unwrap();
+    let mut slot = locked(&self.slot);
     slot.job = job;
     self.generation.fetch_add(1, Ordering::SeqCst);
     self.wake.notify_all();
@@ -161,7 +176,7 @@ fn worker(
   loop {
     // Attend un travail (ou l'arrêt).
     let (job, seen) = {
-      let mut slot = shared.slot.lock().unwrap();
+      let mut slot = locked(&shared.slot);
       loop {
         if slot.stop {
           return;
@@ -173,7 +188,7 @@ fn worker(
         }
         // Sans travail, on libère la machine virtuelle : le dataset périmé peut être désalloué.
         drop(vm.take());
-        slot = shared.wake.wait(slot).unwrap();
+        slot = shared.wake.wait(slot).unwrap_or_else(PoisonError::into_inner);
       }
     };
 
@@ -385,13 +400,13 @@ impl Miner {
 
   pub fn set_paused(&self, paused: bool) {
     self.shared.paused.store(paused, Ordering::SeqCst);
-    let _guard = self.shared.slot.lock().unwrap();
+    let _guard = locked(&self.shared.slot);
     self.shared.wake.notify_all();
   }
 
   pub fn stats(&self) -> Stats {
     let total = self.shared.hashes.load(Ordering::Relaxed);
-    let mut info = self.info.lock().unwrap();
+    let mut info = locked(&self.info);
     info.meter.push(total);
     let paused = self.shared.paused.load(Ordering::Relaxed);
     Stats {
@@ -421,7 +436,7 @@ impl Miner {
       task.abort();
     }
     {
-      let mut slot = self.shared.slot.lock().unwrap();
+      let mut slot = locked(&self.shared.slot);
       slot.stop = true;
       slot.job = None;
       self.shared.generation.fetch_add(1, Ordering::SeqCst);
@@ -466,7 +481,7 @@ async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, partial: &mut Vec<u8
 }
 
 fn set_status(info: &Mutex<Info>, status: impl Into<String>) {
-  info.lock().unwrap().status = status.into();
+  locked(&info).status = status.into();
 }
 
 async fn stratum_loop(
@@ -487,7 +502,7 @@ async fn stratum_loop(
     // Sans pool, miner ne sert à rien : on met les threads au repos jusqu'à la reconnexion.
     shared.publish(None);
     {
-      let mut info = info.lock().unwrap();
+      let mut info = locked(&info);
       info.status = "retrying".into();
       info.message = format!("{err} — {} {backoff} s", t("nouvelle tentative dans", "retrying in"));
     }
@@ -537,14 +552,14 @@ async fn stratum_session(
             return Err(format!(
               "{} {}",
               t("connexion refusée par le pool :", "login refused by the pool:"),
-              e["message"].as_str().unwrap_or("error")
+              pool_text(e["message"].as_str().unwrap_or("error"))
             ));
           }
           session = msg["result"]["id"].as_str().unwrap_or_default().to_owned();
           apply_job(&msg["result"]["job"], shared, info, dataset).await?;
         } else if msg.get("id").is_some() {
           // Réponse à une part soumise.
-          let mut info = info.lock().unwrap();
+          let mut info = locked(&info);
           if msg.get("error").is_some_and(|e| !e.is_null()) {
             info.rejected += 1;
           } else if msg["result"]["status"].as_str() == Some("OK") {
@@ -608,7 +623,7 @@ async fn apply_job(
   };
 
   {
-    let mut info = info.lock().unwrap();
+    let mut info = locked(&info);
     info.status = "mining".into();
     info.message.clear();
     info.difficulty = u64::MAX / target.max(1);
@@ -631,7 +646,7 @@ pub fn benchmark(dataset: Arc<Dataset>, groups: &[(usize, Qos)], secs: f64) -> f
   std::thread::sleep(Duration::from_secs_f64(secs));
   let rate = (shared.hashes.load(Ordering::Relaxed) - h0) as f64 / t0.elapsed().as_secs_f64();
   {
-    let mut slot = shared.slot.lock().unwrap();
+    let mut slot = locked(&shared.slot);
     slot.stop = true;
     slot.job = None;
     shared.generation.fetch_add(1, Ordering::SeqCst);
@@ -670,6 +685,12 @@ mod tests {
     let mut bad = BufReader::new(flood.as_slice());
     assert!(read_line(&mut bad, &mut partial).await.is_err());
     assert!(partial.len() <= MAX_LINE);
+  }
+
+  #[test]
+  fn pool_messages_are_tamed() {
+    assert_eq!(pool_text("invalid\naddress\u{1b}[31m"), "invalidaddress[31m");
+    assert_eq!(pool_text(&"x".repeat(5000)).len(), MAX_POOL_TEXT);
   }
 
   #[test]

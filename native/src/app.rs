@@ -6,7 +6,7 @@ use std::{
   io::Write,
   os::unix::fs::{OpenOptionsExt, PermissionsExt},
   path::{Path, PathBuf},
-  sync::{Mutex, OnceLock},
+  sync::{Mutex, MutexGuard, OnceLock, PoisonError},
 };
 
 use serde_json::{json, Value};
@@ -14,7 +14,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use zeroize::{Zeroize, Zeroizing};
 
 use monero_wallet::interface::prelude::*;
-use metalxmr_core::{format_xmr, parse_xmr, MoneroDaemon, Net, PreparedSend, Wallet};
+use metalxmr_core::{format_xmr, parse_xmr, vault, MoneroDaemon, Net, PreparedSend, Wallet};
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -46,11 +46,30 @@ pub struct App {
   tor_updates: Mutex<Option<Tor>>,
   /// Octets reçus par le téléchargement de mise à jour en cours.
   download_progress: AtomicU64,
+  /// Incrémenté à chaque verrouillage : interrompt la synchronisation ou la préparation d'envoi
+  /// en cours, pour que le wallet se ferme tout de suite même si le nœud ne répond plus.
+  lock_epoch: tokio::sync::watch::Sender<u64>,
+}
+
+/// Verrou std qui survit à une panique survenue ailleurs : les états protégés ici (dossier,
+/// état de Tor, mineur) sont remplacés d'un bloc, jamais laissés à moitié modifiés.
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+  mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Message renvoyé quand aucun wallet n'est ouvert (l'interface s'en sert pour se verrouiller).
+fn locked_message() -> &'static str {
+  t("portefeuille verrouillé", "wallet locked")
 }
 
 fn app() -> &'static App {
   static APP: OnceLock<App> = OnceLock::new();
-  APP.get_or_init(|| App {
+  APP.get_or_init(|| {
+    // Une panique est rattrapée à la frontière C (voir `ffi`). Son message peut citer des données
+    // reçues du réseau : on ne l'écrit nulle part. (Les tests gardent leurs messages d'échec.)
+    #[cfg(not(test))]
+    std::panic::set_hook(Box::new(|_| {}));
+    App {
     rt: tokio::runtime::Builder::new_multi_thread()
       .worker_threads(2)
       .enable_all()
@@ -65,7 +84,21 @@ fn app() -> &'static App {
     miner: Mutex::new(None),
     tor_updates: Mutex::new(None),
     download_progress: AtomicU64::new(0),
+    lock_epoch: tokio::sync::watch::channel(0).0,
+    }
   })
+}
+
+/// Après une panique rattrapée : le wallet en mémoire n'est plus digne de confiance (il a pu être
+/// interrompu en pleine mise à jour). On le ferme ; la réouverture repart du coffre sur disque,
+/// dernier état cohérent enregistré.
+pub fn after_panic() {
+  let app = app();
+  app.lock_epoch.send_modify(|epoch| *epoch += 1);
+  app.rt.block_on(async {
+    *app.prepared.lock().await = None;
+    *app.wallet.lock().await = None;
+  });
 }
 
 type R = Result<Value, String>;
@@ -93,7 +126,7 @@ fn net_name(net: Net) -> &'static str {
 
 impl App {
   fn dir(&self) -> Result<PathBuf, String> {
-    self.data_dir.lock().unwrap().clone().ok_or_else(|| t("application non initialisée", "application not initialized").to_string())
+    locked(&self.data_dir).clone().ok_or_else(|| t("application non initialisée", "application not initialized").to_string())
   }
 
   fn vault_path(&self, net: Net) -> Result<PathBuf, String> {
@@ -101,7 +134,7 @@ impl App {
   }
 
   fn tor(&self) -> Option<Tor> {
-    match &*self.tor.lock().unwrap() {
+    match &*locked(&self.tor) {
       TorState::Ready(t) => Some(t.clone()),
       _ => None,
     }
@@ -114,7 +147,7 @@ impl App {
   }
 
   fn tor_for_updates(&self) -> Option<Tor> {
-    let mut slot = self.tor_updates.lock().unwrap();
+    let mut slot = locked(&self.tor_updates);
     if slot.is_none() {
       *slot = self.tor_isolated();
     }
@@ -167,21 +200,21 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       let dir = PathBuf::from(s(req, "data_dir")?);
       std::fs::create_dir_all(&dir).map_err(|e| format!("{} {e}", t("dossier de données :", "data folder:")))?;
       let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-      *app.data_dir.lock().unwrap() = Some(dir);
+      *locked(&app.data_dir) = Some(dir);
       let (p, e) = miner::cores();
       Ok(json!({ "version": env!("CARGO_PKG_VERSION"), "cores_p": p, "cores_e": e, "cpu": randomx::describe_flags() }))
     }
 
     "tor_start" => {
       {
-        let mut tor = app.tor.lock().unwrap();
+        let mut tor = locked(&app.tor);
         if matches!(*tor, TorState::Starting | TorState::Ready(_)) {
           return Ok(json!({ "state": "déjà démarré" }));
         }
         *tor = TorState::Starting;
       }
       let res = net::start_tor(&app.dir()?).await;
-      let mut tor = app.tor.lock().unwrap();
+      let mut tor = locked(&app.tor);
       match res {
         Ok(client) => {
           *tor = TorState::Ready(client);
@@ -199,7 +232,7 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       Ok(json!({}))
     }
 
-    "tor_status" => Ok(match &*app.tor.lock().unwrap() {
+    "tor_status" => Ok(match &*locked(&app.tor) {
       TorState::Off => json!({ "state": "off" }),
       TorState::Starting => json!({ "state": "starting" }),
       TorState::Ready(_) => json!({ "state": "ready" }),
@@ -262,9 +295,8 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
         return Err(t("un portefeuille existe déjà pour ce réseau", "a wallet already exists for this network").into());
       }
       let password = s(req, "password")?;
-      if password.chars().count() < 8 {
-        return Err(t("mot de passe trop court (8 caractères minimum)", "password too short (8 characters minimum)").into());
-      }
+      // Avant tout appel réseau (le cœur revérifie de toute façon).
+      vault::check_new_password(password).map_err(|e| e.to_string())?;
       let wallet = if cmd == "wallet_create" {
         // La hauteur actuelle évite de scanner toute la chaîne pour un wallet neuf.
         let height = app.daemon().await?.latest_block_number().await.map_err(|e| e.to_string())? as u64;
@@ -298,6 +330,9 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
     }
 
     "wallet_close" => {
+      // Interrompt la synchronisation ou la préparation d'envoi en cours : sans cela, la fermeture
+      // attendrait la fin d'un appel au nœud, parfois plusieurs minutes à travers Tor.
+      app.lock_epoch.send_modify(|epoch| *epoch += 1);
       *app.prepared.lock().await = None;
       // La destruction efface les clés et la clé du coffre de la mémoire.
       *app.wallet.lock().await = None;
@@ -317,18 +352,18 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
         pass: req.get("pass").and_then(Value::as_str).unwrap_or("x").to_owned(),
         profile,
       };
-      let old = app.miner.lock().unwrap().take();
+      let old = locked(&app.miner).take();
       if let Some(old) = old {
         tokio::task::spawn_blocking(move || old.stop()).await.map_err(|e| e.to_string())?;
       }
       let miner = Miner::start(tor, config)?;
       let stats = miner.stats();
-      *app.miner.lock().unwrap() = Some(miner);
+      *locked(&app.miner) = Some(miner);
       Ok(json!(stats))
     }
 
     "miner_stop" => {
-      let old = app.miner.lock().unwrap().take();
+      let old = locked(&app.miner).take();
       if let Some(old) = old {
         tokio::task::spawn_blocking(move || old.stop()).await.map_err(|e| e.to_string())?;
       }
@@ -337,13 +372,17 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
 
     "miner_pause" => {
       let paused = req.get("paused").and_then(Value::as_bool).unwrap_or(true);
-      if let Some(m) = app.miner.lock().unwrap().as_ref() {
+      if let Some(m) = locked(&app.miner).as_ref() {
         m.set_paused(paused);
       }
       Ok(json!({ "paused": paused }))
     }
 
-    "miner_stats" => Ok(match app.miner.lock().unwrap().as_ref() {
+    // Réservé aux tests : vérifie qu'une panique du moteur est rattrapée à la frontière C.
+    #[cfg(test)]
+    "test_panic" => panic!("panique de test"),
+
+    "miner_stats" => Ok(match locked(&app.miner).as_ref() {
       Some(m) => json!(m.stats()),
       None => json!(miner::Stats { status: "stopped".into(), ..Default::default() }),
     }),
@@ -375,8 +414,10 @@ fn wipe(value: &mut Value) {
 
 /// Commandes qui exigent un wallet ouvert.
 async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
+  // Abonné avant d'attendre le wallet : un verrouillage demandé pendant l'attente est vu aussi.
+  let mut cancel = app.lock_epoch.subscribe();
   let mut guard = app.wallet.lock().await;
-  let (wallet, path) = guard.as_mut().ok_or(t("portefeuille verrouillé", "wallet locked"))?;
+  let (wallet, path) = guard.as_mut().ok_or(locked_message())?;
 
   match cmd {
     "wallet_info" => Ok(wallet_info(wallet)),
@@ -385,7 +426,13 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
       let daemon = app.daemon().await?;
       let max = req.get("max_blocks").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000);
       let before = wallet.scanned_height();
-      let progress = wallet.sync(&daemon, max).await.map_err(|e| e.to_string())?;
+      // Interruptible : `sync` n'attend le réseau qu'avant de toucher à l'état, l'abandonner à un
+      // point d'attente laisse donc le wallet intact.
+      let progress = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Err(locked_message().into()),
+        res = wallet.sync(&daemon, max) => res.map_err(|e| e.to_string())?,
+      };
       if wallet.scanned_height() != before {
         save(wallet, path)?;
       }
@@ -423,9 +470,6 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
     "change_password" => {
       check_password(wallet, s(req, "password")?)?;
       let new = s(req, "new_password")?;
-      if new.chars().count() < 8 {
-        return Err(t("mot de passe trop court (8 caractères minimum)", "password too short (8 characters minimum)").into());
-      }
       wallet.change_password(new).map_err(|e| e.to_string())?;
       save(wallet, path)?;
       Ok(json!({}))
@@ -444,8 +488,12 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
         "urgent" => FeePriority::Priority,
         _ => return Err(t("priorité inconnue", "unknown priority").into()),
       };
-      let prepared =
-        wallet.prepare_send(&daemon, s(req, "dest")?, amount, priority).await.map_err(|e| e.to_string())?;
+      let dest = s(req, "dest")?;
+      let prepared = tokio::select! {
+        biased;
+        _ = cancel.changed() => return Err(locked_message().into()),
+        res = wallet.prepare_send(&daemon, dest, amount, priority) => res.map_err(|e| e.to_string())?,
+      };
       let out = json!({
         "dest": prepared.dest, "amount": format_xmr(prepared.amount), "fee": format_xmr(prepared.fee),
         "total": format_xmr(prepared.amount.saturating_add(prepared.fee)),
@@ -455,6 +503,10 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
     }
 
     "send_commit" => {
+      // Signer exige de retaper le mot de passe (ou de le déverrouiller par Touch ID) : un Mac
+      // laissé déverrouillé ne suffit pas à vider le solde. Vérifié avant de consommer la
+      // préparation : une faute de frappe ne force pas à tout recommencer.
+      check_password(wallet, s(req, "password")?)?;
       let daemon = app.daemon().await?;
       let prepared = app.prepared.lock().await.take().ok_or(t("aucune transaction préparée", "no prepared transaction"))?;
       let txid = wallet.commit_send(&daemon, prepared).await.map_err(|e| e.to_string())?;
@@ -491,11 +543,94 @@ pub fn call(request: &str) -> String {
   };
   let mut envelope = match response {
     Ok(data) => json!({ "ok": true, "data": data }),
-    Err(error) => json!({ "ok": false, "error": error }),
+    Err(error) => {
+      // Codes stables pour l'interface, indépendants de la langue du message.
+      let code = if error == locked_message() {
+        Some("locked")
+      } else if error == metalxmr_core::Error::BadPassword.to_string() {
+        Some("bad_password")
+      } else {
+        None
+      };
+      json!({ "ok": false, "error": error, "code": code })
+    }
   };
   let text = envelope.to_string();
   // La réponse peut contenir la phrase secrète : seule la copie rendue à l'appelant subsiste
   // (elle est effacée par `metalxmr_free`).
   wipe(&mut envelope);
   text
+}
+
+#[cfg(test)]
+mod tests {
+  use std::ffi::{CStr, CString};
+
+  use serde_json::{json, Value};
+
+  /// Passe par l'interface C, comme l'app Swift.
+  fn call(req: Value) -> Value {
+    let request = CString::new(req.to_string()).unwrap();
+    unsafe {
+      let out = crate::ffi::metalxmr_call(request.as_ptr());
+      assert!(!out.is_null());
+      let res = serde_json::from_str(CStr::from_ptr(out).to_str().unwrap()).unwrap();
+      crate::ffi::metalxmr_free(out);
+      res
+    }
+  }
+
+  /// Un seul test : l'état de l'application est global au processus.
+  #[test]
+  fn wallet_commands_enforce_password_and_lock() {
+    let dir = std::env::temp_dir().join(format!("metalxmr-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(call(json!({ "cmd": "init", "data_dir": dir, "lang": "en" }))["ok"], true);
+
+    let mnemonic = metalxmr_core::Keys::generate().mnemonic();
+    let restore = |password: &str| {
+      call(json!({ "cmd": "wallet_restore", "net": "stagenet", "mnemonic": mnemonic.as_str(), "password": password, "restore_height": 100 }))
+    };
+    // Mots de passe trop faibles refusés, sans rien écrire.
+    assert_eq!(restore("court123")["ok"], false);
+    assert_eq!(restore("aaaaaaaaaaaaaaaa")["ok"], false);
+    assert_eq!(call(json!({ "cmd": "wallet_exists", "net": "stagenet" }))["data"]["exists"], false);
+
+    let password = "mot de passe d'essai";
+    assert_eq!(restore(password)["ok"], true);
+
+    // Le coffre est privé à l'utilisateur.
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(dir.join("wallet-stagenet.vault")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    // Envoyer exige le mot de passe : sans lui, puis avec un mauvais, rien n'est signé.
+    assert_eq!(call(json!({ "cmd": "send_commit" }))["ok"], false);
+    let wrong = call(json!({ "cmd": "send_commit", "password": "mauvais mot de passe" }));
+    assert_eq!((&wrong["ok"], &wrong["code"]), (&json!(false), &json!("bad_password")));
+    // Le bon mot de passe passe le contrôle (et bute ensuite sur l'absence de nœud).
+    let right = call(json!({ "cmd": "send_commit", "password": password }));
+    assert_eq!((&right["ok"], &right["code"]), (&json!(false), &Value::Null));
+
+    // La phrase secrète aussi.
+    assert_eq!(call(json!({ "cmd": "mnemonic", "password": "mauvais mot de passe" }))["code"], "bad_password");
+    assert_eq!(call(json!({ "cmd": "mnemonic", "password": password }))["data"]["mnemonic"], mnemonic.as_str());
+
+    // Verrouillé : toute commande du wallet répond « locked ».
+    assert_eq!(call(json!({ "cmd": "wallet_close" }))["ok"], true);
+    assert_eq!(call(json!({ "cmd": "wallet_info" }))["code"], "locked");
+    assert_eq!(call(json!({ "cmd": "send_commit", "password": password }))["code"], "locked");
+
+    // Une panique du moteur ne ferme pas le processus : elle est rattrapée, et le wallet ouvert
+    // est fermé par prudence.
+    assert_eq!(call(json!({ "cmd": "wallet_open", "net": "stagenet", "password": password }))["ok"], true);
+    let panicked = call(json!({ "cmd": "test_panic" }));
+    assert_eq!((&panicked["ok"], &panicked["code"]), (&json!(false), &json!("locked")));
+    assert_eq!(call(json!({ "cmd": "wallet_info" }))["code"], "locked");
+    // Le moteur reste utilisable après coup.
+    assert_eq!(call(json!({ "cmd": "wallet_open", "net": "stagenet", "password": password }))["ok"], true);
+    assert_eq!(call(json!({ "cmd": "wallet_close" }))["ok"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+  }
 }

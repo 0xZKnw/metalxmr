@@ -1,0 +1,17 @@
+# Avis RustSec ignorés par `cargo audit` : chacun a été vérifié comme inatteignable dans MetalXMR.
+# À revoir à chaque mise à jour des dépendances ; un nouvel avis fait échouer scripts/release.sh.
+[advisories]
+ignore = [
+  # curve25519-dalek 4.1.3, backend AVX-512 : x86_64 uniquement. L'app est arm64 seulement
+  # (Apple Silicon) et l'extension est en wasm32. Version imposée par monero-oxide.
+  "RUSTSEC-2026-0620",
+  # crypto-bigint 0.5.5, opérations pas tout à fait en temps constant : monero-ed25519 ne s'en
+  # sert que pour le hachage vers un point, sur des données publiques de la chaîne.
+  "RUSTSEC-2026-0387",
+  # libsqlite3-sys 0.38.2 : concerne la copie de SQLite embarquée (feature `bundled`). L'app lie
+  # le SQLite du système (/usr/lib/libsqlite3.dylib), et la base est le cache de Tor, en 0700.
+  "RUSTSEC-2026-0459",
+  # rsa 0.9.10 (attaque Marvin) : fuite temporelle sur les opérations à clé privée. Arti ne fait
+  # que vérifier des signatures RSA de relais (clé publique).
+  "RUSTSEC-2023-0071",
+]

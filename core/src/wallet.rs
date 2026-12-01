@@ -155,6 +155,7 @@ impl Wallet {
   }
 
   fn fresh(keys: Keys, net: Net, password: &str, restore_height: u64) -> Result<Self> {
+    crate::vault::check_new_password(password)?;
     let state = State {
       version: 1,
       net,
@@ -202,6 +203,7 @@ impl Wallet {
   }
 
   pub fn change_password(&mut self, new_password: &str) -> Result<()> {
+    crate::vault::check_new_password(new_password)?;
     self.sealer = Sealer::new(new_password)?;
     Ok(())
   }

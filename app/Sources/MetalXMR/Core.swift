@@ -3,6 +3,9 @@ import Foundation
 
 struct CoreError: LocalizedError {
   let message: String
+  /// Code stable du moteur, indépendant de la langue : "locked" (aucun wallet ouvert) ou
+  /// "bad_password".
+  var code: String?
   var errorDescription: String? { message }
 }
 
@@ -19,10 +22,14 @@ enum Core {
   static func callAny(_ cmd: String, _ params: [String: Any] = [:]) async throws -> Any {
     var request = params
     request["cmd"] = cmd
-    let body = try JSONSerialization.data(withJSONObject: request)
+    let encoded = try JSONSerialization.data(withJSONObject: request)
     return try await withCheckedThrowingContinuation { continuation in
       queue.async {
-        let response: Data? = body.withUnsafeBytes { raw -> Data? in
+        // La requête peut contenir le mot de passe ou la phrase secrète, la réponse la phrase
+        // secrète : les deux tampons sont effacés dès qu'ils ont servi.
+        var body = encoded
+        defer { body.resetBytes(in: 0 ..< body.count) }
+        var response: Data? = body.withUnsafeBytes { raw -> Data? in
           // Chaîne C terminée par un octet nul.
           var bytes = [UInt8]()
           bytes.reserveCapacity(raw.count + 1)
@@ -37,8 +44,9 @@ enum Core {
             return Data(bytes: out, count: strlen(out))
           }
         }
-        guard let response,
-          let json = try? JSONSerialization.jsonObject(with: response) as? [String: Any]
+        defer { if let count = response?.count { response?.resetBytes(in: 0 ..< count) } }
+        guard let data = response,
+          let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else {
           continuation.resume(throwing: CoreError(message: t("Réponse illisible du moteur", "Unreadable response from the engine")))
           return
@@ -46,7 +54,8 @@ enum Core {
         if json["ok"] as? Bool == true {
           continuation.resume(returning: json["data"] ?? [:])
         } else {
-          continuation.resume(throwing: CoreError(message: json["error"] as? String ?? t("Erreur inconnue", "Unknown error")))
+          continuation.resume(throwing: CoreError(
+            message: json["error"] as? String ?? t("Erreur inconnue", "Unknown error"), code: json["code"] as? String))
         }
       }
     }

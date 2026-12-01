@@ -6,6 +6,7 @@ cd "$(dirname "$0")/.."
 # SwiftUI a besoin du plugin de macros livré avec Xcode (absent des Command Line Tools).
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
 export MACOSX_DEPLOYMENT_TARGET=14.0
+source scripts/build-env.sh
 
 # Version unique du projet (fichier VERSION) ; le numéro de build compte les commits.
 VERSION="$(tr -d '[:space:]' < VERSION)"
@@ -49,9 +50,16 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Signature locale avec le « hardened runtime ». Le JIT de RandomX exige l'autorisation
-# allow-jit ; rien d'autre n'est ouvert (pas de mémoire exécutable non signée, pas de
-# variables DYLD, pas de bibliothèques tierces).
+# Signature avec le « hardened runtime ». Le JIT de RandomX exige l'autorisation allow-jit ;
+# rien d'autre n'est ouvert (pas de mémoire exécutable non signée, pas de variables DYLD, pas de
+# bibliothèques tierces).
+#
+# Par défaut la signature est locale (« ad hoc », identité « - ») : elle garantit l'intégrité du
+# bundle mais ne porte aucune identité, donc n'importe quel programme du même compte peut
+# remplacer l'app par une autre. Avec un certificat Developer ID, exporter par exemple
+#   METALXMR_SIGN_IDENTITY="Developer ID Application: Nom (ABCDE12345)"
+# l'app porte alors un identifiant d'équipe, que l'installeur de mises à jour exige ensuite.
+SIGN_IDENTITY="${METALXMR_SIGN_IDENTITY:--}"
 cat > build/MetalXMR.entitlements <<'ENT'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -61,5 +69,5 @@ cat > build/MetalXMR.entitlements <<'ENT'
 </dict>
 </plist>
 ENT
-codesign --force --sign - --options runtime --entitlements build/MetalXMR.entitlements "$APP"
+codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements build/MetalXMR.entitlements "$APP"
 echo "OK : $APP"

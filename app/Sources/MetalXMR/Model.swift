@@ -137,8 +137,10 @@ final class AppModel: ObservableObject {
   @Published var pauseOnBattery: Bool = UserDefaults.standard.object(forKey: "pauseOnBattery") as? Bool ?? true {
     didSet { UserDefaults.standard.set(pauseOnBattery, forKey: "pauseOnBattery") }
   }
-  /// Touch ID souhaité (activé par défaut quand le Mac le permet).
-  @Published var touchIDWanted: Bool = UserDefaults.standard.object(forKey: "touchID") as? Bool ?? true {
+  /// Touch ID souhaité. Jamais activé d'office : le mot de passe n'est confié à Touch ID que si
+  /// l'utilisateur le demande. Sans réglage enregistré, on respecte une activation déjà faite par
+  /// une version précédente.
+  @Published var touchIDWanted: Bool = UserDefaults.standard.object(forKey: "touchID") as? Bool ?? AppModel.touchIDEnrolledBefore {
     didSet {
       UserDefaults.standard.set(touchIDWanted, forKey: "touchID")
       // Désactivé : on oublie le mot de passe de tous les réseaux, pas seulement du réseau courant.
@@ -167,9 +169,12 @@ final class AppModel: ObservableObject {
       return nil
     #endif
     do {
-      let password = try await Biometrics.unlock(dir: dataDir, net: net)
+      let unlocked = try await Biometrics.unlock(
+        dir: dataDir, net: net, reason: t("déverrouiller votre portefeuille", "unlock your wallet"))
       do {
-        try await unlock(password: password, enroll: false)
+        try await unlock(password: unlocked.password, enroll: false)
+        // Ancien format (taille du fichier liée à la longueur du mot de passe) : réécrit.
+        if unlocked.legacy { try? Biometrics.enroll(password: unlocked.password, dir: dataDir, net: net) }
         return nil
       } catch {
         // Le mot de passe a changé depuis l'enregistrement : on oublie l'ancien.
@@ -185,7 +190,8 @@ final class AppModel: ObservableObject {
     }
   }
 
-  @Published var autoLockMinutes: Int = UserDefaults.standard.object(forKey: "autoLock") as? Int ?? 5 {
+  /// Minutes d'inactivité avant verrouillage. L'ancienne valeur 0 (« jamais ») devient 30 min.
+  @Published var autoLockMinutes: Int = (UserDefaults.standard.object(forKey: "autoLock") as? Int).map { $0 > 0 ? $0 : 30 } ?? 5 {
     didSet { UserDefaults.standard.set(autoLockMinutes, forKey: "autoLock") }
   }
 
@@ -246,8 +252,14 @@ final class AppModel: ObservableObject {
   private var lastActivity = Date()
   private var observers: [Any] = []
 
-  var dataDir: URL {
-    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MetalXMR")
+  nonisolated static let dataDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+    .appendingPathComponent("MetalXMR")
+
+  var dataDir: URL { Self.dataDirectory }
+
+  /// Vrai si une version précédente a déjà enregistré un mot de passe derrière Touch ID.
+  nonisolated static let touchIDEnrolledBefore = ["mainnet", "stagenet", "testnet"].contains {
+    Biometrics.isEnrolled(dataDirectory, $0)
   }
 
   func start() async {
@@ -384,12 +396,15 @@ final class AppModel: ObservableObject {
   func lock() async {
     syncTask?.cancel()
     syncTask = nil
-    _ = try? await Core.call("wallet_close")
+    // L'écran se verrouille d'abord : rien ne reste affiché pendant que le moteur ferme le wallet.
+    if phase == .ready { phase = .locked }
     wallet = WalletInfo()
     history = []
     addresses = []
+    syncing = false
     NSPasteboard.general.clearContents()
-    if phase == .ready { phase = .locked }
+    // Interrompt la synchronisation en cours et efface les clés de la mémoire.
+    _ = try? await Core.call("wallet_close")
   }
 
   func refreshLists() async {
@@ -449,6 +464,11 @@ final class AppModel: ObservableObject {
           if done || (res["new_outputs"] as? Int ?? 0) > 0 { await self.refreshLists() }
         } catch {
           if Task.isCancelled { return }
+          // Le moteur a fermé le wallet de lui-même (erreur interne rattrapée) : l'écran suit.
+          if (error as? CoreError)?.code == "locked" {
+            await self.lock()
+            return
+          }
           self.syncError = error.localizedDescription
           done = true
         }
@@ -478,14 +498,27 @@ final class AppModel: ObservableObject {
       total: r["total"] as? String ?? "")
   }
 
-  func commitSend() async throws -> String {
-    let r = try await Core.call("send_commit")
+  /// Signe et diffuse. `password` : retapé, ou sorti de Touch ID par `passwordFromTouchID`.
+  func commitSend(password: String) async throws -> String {
+    let r = try await Core.call("send_commit", ["password": password])
     if let w = r["wallet"] as? [String: Any] { wallet = WalletInfo(w) }
     await refreshLists()
     return r["tx"] as? String ?? ""
   }
 
   func cancelSend() async { _ = try? await Core.call("send_cancel") }
+
+  /// Demande l'empreinte pour une action sensible et renvoie le mot de passe (nil : annulé).
+  func passwordFromTouchID(reason: String) async throws -> String? {
+    do {
+      return try await Biometrics.unlock(dir: dataDir, net: net, reason: reason).password
+    } catch Biometrics.Failure.cancelled {
+      return nil
+    } catch {
+      refreshTouchID()
+      throw error
+    }
+  }
 
   func revealMnemonic(password: String) async throws -> String {
     try await Core.call("mnemonic", ["password": password])["mnemonic"] as? String ?? ""
@@ -559,6 +592,11 @@ final class AppModel: ObservableObject {
     observers.append(
       DistributedNotificationCenter.default().addObserver(
         forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: lockNow))
+    // Permutation rapide d'utilisateur : la session passe en arrière-plan sans que l'écran se
+    // verrouille forcément.
+    observers.append(
+      NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main, using: lockNow))
     if let monitor = NSEvent.addLocalMonitorForEvents(
       matching: [.keyDown, .leftMouseDown, .scrollWheel, .mouseMoved],
       handler: { [weak self] event in

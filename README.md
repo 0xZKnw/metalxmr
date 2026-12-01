@@ -11,20 +11,36 @@ English and French.
 
 - **Native SwiftUI app** for macOS 14+, desktop layout, keyboard shortcuts (⌘1–⌘5, ⌘L to lock).
 - **Wallet**: create, restore from the standard 25-word phrase (compatible with the official
-  wallet), subaddresses, sync, send with fee preview and explicit confirmation.
+  wallet), subaddresses, sync, send with fee preview. Signing a transaction requires Touch ID or
+  the password again: an unlocked Mac is not enough to spend.
 - **Private by default**: an embedded Tor client ([Arti](https://gitlab.torproject.org/tpo/core/arti))
   carries all traffic. Cleartext connections are refused unless the node is a `.onion` or on
   `localhost`; remote nodes must use TLS.
 - **Secure storage**: the wallet is an encrypted vault (Argon2id + XChaCha20-Poly1305, header
-  authenticated), written atomically with `0600` permissions and excluded from backups.
-- **Touch ID unlock**: the vault password is encrypted with a Secure Enclave key that only your
-  fingerprint can use (`biometryCurrentSet`: adding or removing a fingerprint invalidates it).
-  Works with a locally signed build, no Apple Developer account needed. Password fallback.
-- **Auto-lock** after inactivity, when the display sleeps or the session locks; keys are wiped
-  from memory. The secret phrase is hidden from screenshots while displayed.
+  authenticated), written atomically with `0600` permissions and excluded from backups. New
+  passwords need at least 10 characters, 5 of them different.
+- **Touch ID unlock** (opt-in): the vault password is encrypted with a Secure Enclave key that only
+  your fingerprint can use (`biometryCurrentSet`: adding or removing a fingerprint invalidates it).
+  The file is padded, so it does not reveal the password's length. Works with a locally signed
+  build, no Apple Developer account needed. Password fallback.
+- **Auto-lock** after inactivity (30 minutes at most), when the display sleeps, the session locks
+  or another user takes over. Locking is immediate even in the middle of a sync, and keys are wiped
+  from memory; the engine also wipes every buffer it frees. The secret phrase is hidden from
+  screenshots while displayed.
 - **Miner**: RandomX with the ARM64 JIT and hardware AES, full 2 GiB dataset built on all cores,
   pipelined hashing, Stratum client (P2Pool or any pool). Pauses on battery and on thermal pressure.
 - **Hardened runtime**: the only entitlement is `allow-jit`, needed by RandomX.
+
+### What it does not protect against
+
+- **Malware running under your macOS account.** The build is signed locally (ad hoc), without an
+  Apple Developer ID, so another program of the same account can replace the app, copy the vault
+  to guess its password offline, or show its own Touch ID prompt to obtain the password. Only touch
+  the sensor for a prompt you triggered yourself. Signing with a Developer ID
+  (`METALXMR_SIGN_IDENTITY`, see `scripts/build-app.sh`) removes the first of these.
+- **A lying node.** Blocks are not verified (no proof-of-work check), so a public node can show an
+  incoming payment that does not exist or weaken the anonymity of what you send. It cannot spend
+  your funds. For meaningful amounts, use your own node.
 
 ### Miner profiles (measured on an Apple M5, 4 P-cores + 6 E-cores)
 
@@ -66,8 +82,15 @@ cargo run --release -p metalxmr-native --example e2e /tmp/metalxmr-e2e
 
 Releases are published on GitHub by `scripts/release.sh` (version from `VERSION`, notes from
 `docs/releases/v<version>.md`). Each release ships a DMG, its `.sha256` and a `.sig`: an Ed25519
-signature of the DMG's name and SHA-256, made with a key kept in the release machine's Keychain
-(public key in `scripts/release-public-key.txt`, embedded in the app).
+signature of the DMG's name and SHA-256 (public key in `scripts/release-public-key.txt`, embedded
+in the app).
+
+The private key is sealed by the release machine's Secure Enclave (`scripts/release-key.swift`):
+every signature needs Touch ID or the Mac's password, so a program running under the same account
+cannot sign an update silently. The sealed file only works on that Mac: keep an offline copy of the
+key. `release.sh` also runs `cargo audit` and refuses to publish with an unreviewed advisory
+(reviewed exceptions are in `.cargo/audit.toml`). Build paths are remapped, so the published binary
+does not contain the build machine's user name.
 
 The app checks for updates once per launch, through Tor, downloads the newest release of its
 channel (stable or beta), verifies size, the SHA-256 published by GitHub and the signature, then

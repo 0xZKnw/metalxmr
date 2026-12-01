@@ -120,6 +120,27 @@ impl Sealer {
   }
 }
 
+/// Longueur minimale d'un nouveau mot de passe, en caractères.
+pub const MIN_PASSWORD_CHARS: usize = 10;
+/// Nombre minimal de caractères différents dans un nouveau mot de passe.
+pub const MIN_PASSWORD_DISTINCT: usize = 5;
+
+/// Refuse un nouveau mot de passe trop faible. Le coffre est un fichier : quiconque le copie peut
+/// essayer des mots de passe hors ligne, seule leur robustesse le protège alors. Ne s'applique
+/// qu'à la création et au changement : un coffre existant s'ouvre toujours avec son mot de passe.
+pub fn check_new_password(password: &str) -> Result<()> {
+  // Sans copie du mot de passe : on compte les caractères jamais vus plus tôt dans la chaîne.
+  let distinct = password
+    .chars()
+    .enumerate()
+    .filter(|(i, c)| !password.chars().take(*i).any(|earlier| earlier == *c))
+    .count();
+  if password.chars().count() < MIN_PASSWORD_CHARS || distinct < MIN_PASSWORD_DISTINCT {
+    return Err(Error::WeakPassword);
+  }
+  Ok(())
+}
+
 pub fn seal_with(password: &str, plaintext: &[u8], kdf: Kdf) -> Result<Vec<u8>> {
   Sealer::with_kdf(password, kdf)?.seal(plaintext)
 }
@@ -170,6 +191,19 @@ mod tests {
     let a = seal_with("pw", b"secret", FAST).unwrap();
     let b = seal_with("pw", b"secret", FAST).unwrap();
     assert_ne!(a, b);
+  }
+
+  #[test]
+  fn new_passwords_must_be_strong_enough() {
+    assert!(check_new_password("mot de passe d'essai").is_ok());
+    assert!(check_new_password("Tr0ub4dor&3").is_ok());
+    // Trop court, même varié.
+    assert!(matches!(check_new_password("aB3$efgh9"), Err(Error::WeakPassword)));
+    // Assez long mais presque un seul caractère.
+    assert!(matches!(check_new_password("aaaaaaaaaaaa"), Err(Error::WeakPassword)));
+    assert!(matches!(check_new_password("abababababab"), Err(Error::WeakPassword)));
+    // Les caractères non ASCII comptent pour un caractère, pas pour leurs octets.
+    assert!(matches!(check_new_password("éèàùç"), Err(Error::WeakPassword)));
   }
 
   #[test]
