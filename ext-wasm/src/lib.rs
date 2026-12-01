@@ -22,6 +22,9 @@ extern "C" {
   fn js_fetch(input: &web_sys::Request) -> js_sys::Promise;
 }
 
+/// Plafond dur d'une réponse du nœud, même quand l'appelant n'en fixe pas (comme l'app native).
+const MAX_RESPONSE: usize = 256 << 20;
+
 /// Transport HTTP vers le nœud, via `fetch`.
 #[derive(Clone)]
 struct FetchTransport {
@@ -57,12 +60,26 @@ impl FetchTransport {
     if !response.ok() {
       return Err(InterfaceError::InterfaceError(format!("{} {}", t("le nœud a répondu", "the node replied"), response.status())));
     }
-    let buffer = JsFuture::from(response.array_buffer().map_err(js_err)?).await.map_err(js_err)?;
-    let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
-    if limit.is_some_and(|l| bytes.len() > l) {
-      return Err(InterfaceError::InvalidInterface(t("réponse du nœud trop grande", "node response too large").to_owned()));
+    // Lu morceau par morceau : la limite s'applique pendant le téléchargement, pas après. Sans
+    // cela, un nœud hostile ferait charger des gigaoctets à la page avant tout contrôle.
+    let limit = limit.unwrap_or(MAX_RESPONSE).min(MAX_RESPONSE);
+    let Some(body) = response.body() else { return Ok(vec![]) };
+    let reader: web_sys::ReadableStreamDefaultReader = body.get_reader().unchecked_into();
+    let mut bytes = Vec::new();
+    loop {
+      let chunk = JsFuture::from(reader.read()).await.map_err(js_err)?;
+      if js_sys::Reflect::get(&chunk, &"done".into()).map_err(js_err)?.is_truthy() {
+        return Ok(bytes);
+      }
+      let data = js_sys::Uint8Array::new(&js_sys::Reflect::get(&chunk, &"value".into()).map_err(js_err)?);
+      if bytes.len().saturating_add(data.length() as usize) > limit {
+        let _ = reader.cancel();
+        return Err(InterfaceError::InvalidInterface(t("réponse du nœud trop grande", "node response too large").to_owned()));
+      }
+      let at = bytes.len();
+      bytes.resize(at + data.length() as usize, 0);
+      data.copy_to(&mut bytes[at ..]);
     }
-    Ok(bytes)
   }
 }
 
@@ -179,7 +196,8 @@ async fn handle(cmd: &str, req: &Value) -> R {
       metalxmr_core::vault::check_new_password(password).map_err(|e| e.to_string())?;
       let wallet = if cmd == "wallet_create" {
         let height = daemon()?.latest_block_number().await.map_err(|e| e.to_string())? as u64;
-        Wallet::create(net, password, height)
+        // L'heure sert à refuser une hauteur dans le futur (nœud menteur), voir `Wallet::create`.
+        Wallet::create(net, password, height, (js_sys::Date::now() / 1000.0) as u64)
       } else {
         let height = req.get("restore_height").and_then(Value::as_u64).unwrap_or(0);
         Wallet::restore(net, s(req, "mnemonic")?, password, height)
@@ -260,6 +278,21 @@ async fn handle(cmd: &str, req: &Value) -> R {
       let password = s(req, "password")?;
       with_wallet(|w| match w.check_password(password) {
         Ok(true) => Ok(json!({ "mnemonic": w.mnemonic().as_str() })),
+        Ok(false) => Err(metalxmr_core::Error::BadPassword.to_string()),
+        Err(e) => Err(e.to_string()),
+      })
+    }
+
+    "rescan" => {
+      // Repart de la hauteur de restauration (ou de `from`) : mot de passe exigé.
+      let password = s(req, "password")?;
+      let from = req.get("from").and_then(Value::as_u64);
+      STATE.with(|st| st.borrow_mut().prepared = None);
+      with_wallet(|w| match w.check_password(password) {
+        Ok(true) => {
+          w.rescan(from);
+          Ok(json!({ "wallet": info(w), "vault": vault(w)? }))
+        }
         Ok(false) => Err(metalxmr_core::Error::BadPassword.to_string()),
         Err(e) => Err(e.to_string()),
       })

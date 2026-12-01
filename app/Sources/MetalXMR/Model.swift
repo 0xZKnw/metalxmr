@@ -290,9 +290,10 @@ final class AppModel: ObservableObject {
   }
 
   var minerStatusText: String {
-    // P2Pool synchronise sa sidechain avant d'accepter le mineur (une à deux minutes).
+    // P2Pool synchronise sa sidechain avant d'accepter le mineur. À travers Tor : 5 min 20 s
+    // mesurées le 1er décembre 2026 (cache vide), contre 1 min 15 s en direct.
     if usesP2Pool, p2pool.status == "syncing", ["connecting", "retrying"].contains(miner.status) {
-      return t("Synchronisation de P2Pool (1 à 2 min)…", "P2Pool is syncing (1 to 2 min)…")
+      return t("Synchronisation de P2Pool via Tor (environ 5 min)…", "P2Pool is syncing through Tor (about 5 min)…")
     }
     if usesP2Pool, p2pool.status == "exited" {
       return p2pool.message.isEmpty ? t("P2Pool s'est arrêté", "P2Pool stopped") : p2pool.message
@@ -453,6 +454,8 @@ final class AppModel: ObservableObject {
   func create(password: String) async throws -> String {
     let res = try await Core.call("wallet_create", ["net": net, "password": password])
     wallet = WalletInfo(res)
+    // Le wallet est ouvert dès maintenant (écran de sauvegarde) : le délai d'inactivité repart d'ici.
+    lastActivity = Date()
     enrollTouchID(password)
     return res["mnemonic"] as? String ?? ""
   }
@@ -480,11 +483,17 @@ final class AppModel: ObservableObject {
     Task { await refreshLists() }
   }
 
+  /// Un wallet est ouvert dans le moteur : écran principal, ou sauvegarde de la phrase secrète
+  /// juste après la création (les 25 mots sont alors à l'écran).
+  private var walletOpen: Bool { phase == .ready || (phase == .onboarding && !wallet.address.isEmpty) }
+
   func lock() async {
     syncTask?.cancel()
     syncTask = nil
     // L'écran se verrouille d'abord : rien ne reste affiché pendant que le moteur ferme le wallet.
-    if phase == .ready { phase = .locked }
+    // Vaut aussi pour l'écran de sauvegarde : sans cela, la phrase secrète restait affichée après
+    // la mise en veille de l'écran ou le verrouillage de la session.
+    if walletOpen { phase = .locked }
     wallet = WalletInfo()
     history = []
     addresses = []
@@ -609,6 +618,17 @@ final class AppModel: ObservableObject {
     }
   }
 
+  /// Oublie ce qui a été lu sur la chaîne et rescanne depuis `from` (nil : la hauteur de
+  /// restauration). Pour un solde ou un historique faussé par un nœud menteur ou détraqué.
+  func rescan(password: String, from: Int?) async throws {
+    var params: [String: Any] = ["password": password]
+    if let from { params["from"] = from }
+    wallet = WalletInfo(try await Core.call("rescan", params))
+    history = []
+    syncStart = wallet.scannedHeight
+    startSyncLoop()
+  }
+
   func revealMnemonic(password: String) async throws -> String {
     try await Core.call("mnemonic", ["password": password])["mnemonic"] as? String ?? ""
   }
@@ -722,7 +742,7 @@ final class AppModel: ObservableObject {
   func touch() { lastActivity = Date() }
 
   private func checkAutoLock() {
-    guard phase == .ready, autoLockMinutes > 0 else { return }
+    guard walletOpen, autoLockMinutes > 0 else { return }
     if Date().timeIntervalSince(lastActivity) > Double(autoLockMinutes * 60) {
       Task { await lock() }
     }

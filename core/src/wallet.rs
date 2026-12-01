@@ -133,6 +133,65 @@ pub struct Wallet {
   sealer: Sealer,
 }
 
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn refuses_a_creation_height_in_the_future() {
+    // 1er décembre 2026 : mainnet était au bloc 3 818 559.
+    let now = 1_796_146_548;
+    let password = "mot de passe d'essai";
+    assert!(Wallet::create(Net::Mainnet, password, 3_818_559, now).is_ok());
+    // Un nœud qui annonce une hauteur lointaine rendrait le wallet aveugle : refusé.
+    assert!(matches!(Wallet::create(Net::Mainnet, password, 10_000_000, now), Err(Error::NodeMisbehaved(_))));
+  }
+
+  fn owned(height: u64, amount: u64) -> Owned {
+    Owned {
+      data: String::new(),
+      key_image: format!("{height:064x}"),
+      amount,
+      height,
+      time: 0,
+      tx: format!("{amount:064x}"),
+      subaddress: 0,
+      lock: Lock::None,
+      spent: None,
+    }
+  }
+
+  #[test]
+  fn rescan_forgets_what_the_chain_said_and_keeps_the_rest() {
+    let mut w = Wallet::create(Net::Stagenet, "mot de passe d'essai", 1_000, 1_796_146_548).unwrap();
+    w.new_subaddress();
+    // État appris d'un nœud : une sortie (peut-être inventée), des blocs récents, un envoi.
+    w.state.next_height = 1_500;
+    w.state.outputs.push(owned(1_200, 5 * crate::ATOMIC_PER_XMR));
+    w.state.recent.push((1_499, "00".repeat(32)));
+    w.state.sent.push(Sent { tx: "ab".repeat(32), dest: "dest".into(), amount: 1, fee: 1 });
+    assert_eq!(w.balance().total, 5 * crate::ATOMIC_PER_XMR);
+    let address = w.primary_address();
+
+    // Sans hauteur : depuis la hauteur de restauration.
+    assert_eq!(w.rescan(None), 1_000);
+    assert_eq!((w.scanned_height(), w.restore_height(), w.balance().total), (1_000, 1_000, 0));
+    assert!(w.state.recent.is_empty());
+    // Gardés : clés, sous-adresses, détail des envois.
+    assert_eq!((w.primary_address(), w.subaddress_count(), w.state.sent.len()), (address, 1, 1));
+
+    // Plus tôt : accepté (hauteur de départ trop haute à la création). Plus tard que ce qui est
+    // scanné : ramené à ce qui est scanné.
+    assert_eq!(w.rescan(Some(400)), 400);
+    assert_eq!(w.rescan(Some(9_000_000)), 400);
+    assert_eq!(w.restore_height(), 400);
+
+    // L'état rescanné survit à une fermeture.
+    let reopened = Wallet::open("mot de passe d'essai", &w.seal().unwrap()).unwrap();
+    assert_eq!((reopened.scanned_height(), reopened.balance().total), (400, 0));
+  }
+}
+
 fn h(bytes: impl AsRef<[u8]>) -> String {
   hex::encode(bytes)
 }
@@ -170,8 +229,18 @@ impl Wallet {
     Self::build(state, Sealer::new(password)?)
   }
 
-  /// Nouveau wallet. `height` = hauteur actuelle de la chaîne : rien d'antérieur n'est à scanner.
-  pub fn create(net: Net, password: &str, height: u64) -> Result<Self> {
+  /// Nouveau wallet. `height` = hauteur actuelle de la chaîne, annoncée par le nœud : rien
+  /// d'antérieur n'est à scanner. `unix_time` = l'heure de la machine.
+  ///
+  /// Une hauteur dans le futur est refusée : le wallet ne scannerait rien avant que la chaîne ne
+  /// l'atteigne, et ne verrait donc aucun paiement reçu d'ici là, même après un changement de
+  /// nœud. Un nœud menteur (ou détraqué) pourrait ainsi rendre un wallet neuf aveugle pour de bon.
+  pub fn create(net: Net, password: &str, height: u64, unix_time: u64) -> Result<Self> {
+    if height > net.max_plausible_height(unix_time) {
+      return Err(Error::NodeMisbehaved(
+        t("hauteur de chaîne dans le futur, essayez un autre nœud", "chain height is in the future, try another node").into(),
+      ));
+    }
     Self::fresh(Keys::generate(), net, password, height)
   }
 
@@ -290,6 +359,26 @@ impl Wallet {
     }
     self.state.recent.retain(|(n, _)| *n < to);
     self.state.next_height = to;
+  }
+
+  /// Oublie tout ce qui a été lu sur la chaîne et repart de `from` (par défaut, la hauteur de
+  /// restauration) : le prochain `sync` rescanne depuis là.
+  ///
+  /// Sert quand l'état a été appris d'un nœud menteur ou détraqué (paiements inventés, dépenses
+  /// cachées, hauteur de départ trop haute) : au-delà des 64 derniers blocs, une réorganisation
+  /// ne les corrige plus. Les clés, les sous-adresses et le détail des envois faits par ce wallet
+  /// (destinataire, montant, frais) sont gardés ; une dépense pas encore minée redevient
+  /// disponible jusqu'à ce qu'elle soit vue sur la chaîne.
+  ///
+  /// `from` ne dépasse jamais ce qui est déjà scanné : avancer le départ ferait perdre de vue des
+  /// paiements. Renvoie la hauteur de départ retenue.
+  pub fn rescan(&mut self, from: Option<u64>) -> u64 {
+    let from = from.unwrap_or(self.state.restore_height).min(self.state.next_height);
+    self.state.restore_height = from;
+    self.state.next_height = from;
+    self.state.outputs.clear();
+    self.state.recent.clear();
+    from
   }
 
   /// Scanne au plus `max_blocks` blocs. À rappeler jusqu'à `done`.

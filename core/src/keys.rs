@@ -23,7 +23,26 @@ pub enum Net {
   Testnet,
 }
 
+/// Marge au-dessus de la hauteur estimée (deux semaines de blocs) : horloge du Mac un peu en
+/// avance, blocs un peu plus rapides que prévu.
+const HEIGHT_MARGIN: u64 = 10_080;
+
 impl Net {
+  /// Hauteur de chaîne maximale plausible à l'instant `unix_time` (secondes).
+  ///
+  /// Même repère que `wallet2` (`get_approximate_blockchain_height`) : le bloc et la date du
+  /// passage à un bloc toutes les 120 s. Le 1er décembre 2026, l'estimation dépassait la hauteur
+  /// réelle de 2 900 blocs sur mainnet et de 62 700 sur stagenet (ses arrêts passés) : c'est une
+  /// borne haute, pas une estimation fine.
+  pub fn max_plausible_height(self, unix_time: u64) -> u64 {
+    let (fork_height, fork_time): (u64, u64) = match self {
+      Net::Mainnet => (1_009_827, 1_458_748_658),
+      Net::Stagenet => (32_000, 1_520_937_818),
+      Net::Testnet => (624_634, 1_448_285_909),
+    };
+    fork_height + unix_time.saturating_sub(fork_time) / 120 + HEIGHT_MARGIN
+  }
+
   pub fn network(self) -> Network {
     match self {
       Net::Mainnet => Network::Mainnet,
@@ -122,6 +141,18 @@ mod tests {
     // Le 25e mot est une somme de contrôle : un mot arbitraire doit presque toujours échouer.
     let other = Keys::from_mnemonic(&words.join(" "));
     assert!(other.is_err() || words[24] == keys.mnemonic().split(' ').nth(24).unwrap());
+  }
+
+  #[test]
+  fn plausible_heights() {
+    // Hauteurs relevées sur des nœuds publics le 1er décembre 2026 à 17 h 35 UTC.
+    let now = 1_796_146_548;
+    for (net, real) in [(Net::Mainnet, 3_818_559u64), (Net::Stagenet, 2_262_703)] {
+      let max = net.max_plausible_height(now);
+      assert!(real <= max, "{net:?} : {real} > {max}");
+      // Un an d'avance n'est jamais accepté.
+      assert!(real + 262_800 > max, "{net:?} : borne trop lâche ({max})");
+    }
   }
 
   #[test]

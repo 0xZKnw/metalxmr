@@ -33,6 +33,10 @@ const SHARE_QUEUE: usize = 256;
 
 /// Longueur maximale d'un message du pool montré à l'utilisateur.
 const MAX_POOL_TEXT: usize = 120;
+/// Longueur maximale d'un identifiant de travail ou de session. Il est renvoyé au pool avec chaque
+/// part : sans borne, un pool hostile (cible triviale + identifiant de 64 Ko) ferait émettre des
+/// centaines de Mo par seconde.
+const MAX_POOL_ID: usize = 128;
 
 /// Verrou std qui survit à la panique d'un autre thread : un thread de minage qui tombe ne doit
 /// pas entraîner les autres ni l'interface.
@@ -43,7 +47,7 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Texte venu du pool, rendu inoffensif avant affichage : une seule ligne, longueur bornée.
 /// Un pool hostile ne peut pas afficher un long message d'hameçonnage dans l'app.
 fn pool_text(text: &str) -> String {
-  text.chars().filter(|c| !c.is_control()).take(MAX_POOL_TEXT).collect()
+  net::untrusted_text(text, MAX_POOL_TEXT)
 }
 
 /// Profil d'utilisation du processeur.
@@ -325,11 +329,17 @@ struct Info {
   meter: Meter,
 }
 
+/// Dit si l'autre bout d'une connexion locale, partie du port donné, est bien le pool attendu.
+pub type PeerCheck = Arc<dyn Fn(u16) -> bool + Send + Sync>;
+
 pub struct Config {
   pub pool: Endpoint,
   pub user: String,
   pub pass: String,
   pub profile: Profile,
+  /// Pool local dont le processus est connu (P2Pool embarqué) : le mineur ne lui parle qu'après
+  /// avoir vérifié que c'est bien lui qui a accepté la connexion (voir `connect_verified`).
+  pub local_peer: Option<PeerCheck>,
 }
 
 /// Un mineur en cours d'exécution. `stop` (ou la destruction) arrête tout proprement.
@@ -534,6 +544,34 @@ async fn stratum_loop(
   }
 }
 
+/// Connexion à un pool de cette machine dont on connaît le processus (P2Pool embarqué).
+///
+/// Un port local n'authentifie rien : n'importe quel programme de la machine peut ouvrir
+/// 127.0.0.1:3333 avant P2Pool et se faire passer pour lui, pour récupérer la puissance de calcul
+/// et l'adresse du wallet. Rien n'est donc envoyé avant que `is_ours` ait reconnu le processus qui
+/// tient l'autre bout de la connexion.
+async fn connect_verified(port: u16, is_ours: &PeerCheck) -> Result<net::Stream, String> {
+  let tcp = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
+    .await
+    .map_err(|e| format!("{} {e}", t("connexion locale :", "local connection:")))?;
+  let local = tcp.local_addr().map_err(|e| format!("{} {e}", t("connexion locale :", "local connection:")))?.port();
+  // Le pool accepte la connexion au prochain tour de sa boucle : on lui laisse un instant.
+  for _ in 0 .. 30 {
+    if is_ours(local) {
+      return Ok(Box::pin(tcp));
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+  }
+  Err(format!(
+    "{} {port} {}",
+    t("le port", "port"),
+    t(
+      "est tenu par un autre programme que P2Pool : rien ne lui est envoyé",
+      "is held by a program other than P2Pool: nothing is sent to it"
+    )
+  ))
+}
+
 async fn stratum_session(
   tor: Option<&Tor>,
   config: &Config,
@@ -542,7 +580,13 @@ async fn stratum_session(
   shares: &mut mpsc::Receiver<Share>,
   dataset: &mut Option<Arc<Dataset>>,
 ) -> Result<(), String> {
-  let stream = tokio::time::timeout(Duration::from_secs(90), net::connect(tor, &config.pool))
+  let connecting = async {
+    match &config.local_peer {
+      Some(is_ours) => connect_verified(config.pool.port, is_ours).await,
+      None => net::connect(tor, &config.pool).await,
+    }
+  };
+  let stream = tokio::time::timeout(Duration::from_secs(90), connecting)
     .await
     .map_err(|_| t("délai de connexion dépassé", "connection timed out").to_string())??;
   let (read, mut write) = tokio::io::split(stream);
@@ -577,6 +621,9 @@ async fn stratum_session(
             ));
           }
           session = msg["result"]["id"].as_str().unwrap_or_default().to_owned();
+          if session.len() > MAX_POOL_ID {
+            return Err(t("réponse du pool illisible (identifiant)", "unreadable pool reply (identifier)").into());
+          }
           apply_job(&msg["result"]["job"], shared, info, dataset).await?;
         } else if msg.get("id").is_some() {
           // Réponse à une part soumise.
@@ -624,6 +671,9 @@ async fn apply_job(
     return Err(t("travail illisible (graine)", "unreadable job (seed)").into());
   }
   let id = job["job_id"].as_str().unwrap_or_default().to_owned();
+  if id.len() > MAX_POOL_ID {
+    return Err(t("travail illisible (identifiant)", "unreadable job (identifier)").into());
+  }
   let height = job["height"].as_u64().unwrap_or(0);
 
   let current = match dataset.as_ref().filter(|d| d.seed == seed) {
@@ -730,6 +780,33 @@ mod tests {
     let mut bad = BufReader::new(flood.as_slice());
     assert!(read_line(&mut bad, &mut partial).await.is_err());
     assert!(partial.len() <= MAX_LINE);
+  }
+
+  /// Un programme qui tient le port du pool local à la place de P2Pool n'obtient ni l'adresse du
+  /// wallet ni la puissance de calcul : la connexion est abandonnée avant le premier octet.
+  #[tokio::test]
+  async fn impostor_on_the_local_pool_port_gets_nothing() {
+    use tokio::io::AsyncReadExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let impostor = tokio::spawn(async move {
+      let (mut socket, _) = listener.accept().await.unwrap();
+      let mut received = Vec::new();
+      let _ = socket.read_to_end(&mut received).await;
+      received
+    });
+
+    // Le processus attendu n'a pas accepté cette connexion.
+    let refuse: PeerCheck = Arc::new(|_| false);
+    assert!(connect_verified(port, &refuse).await.is_err());
+    assert!(impostor.await.unwrap().is_empty(), "l'imposteur ne doit rien recevoir");
+
+    // Le bon processus : la connexion est rendue, prête pour le login.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accept: PeerCheck = Arc::new(|_| true);
+    assert!(connect_verified(port, &accept).await.is_ok());
   }
 
   #[test]

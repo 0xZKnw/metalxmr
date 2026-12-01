@@ -41,6 +41,13 @@ pub async fn start_tor(data_dir: &Path) -> Result<Tor, String> {
   TorClient::create_bootstrapped(config).await.map_err(|e| format!("{} {e}", t("démarrage de Tor :", "starting Tor:")))
 }
 
+/// Texte venu du réseau (pool, nœud), rendu inoffensif avant affichage : une seule ligne, longueur
+/// bornée. L'app l'affiche dans sa propre interface : sans cela, un serveur hostile y ferait
+/// apparaître un long message d'hameçonnage (« envoyez votre phrase secrète à… »).
+pub fn untrusted_text(text: &str, max: usize) -> String {
+  text.chars().filter(|c| !c.is_control()).take(max).collect()
+}
+
 /// Destination réseau analysée et validée.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {

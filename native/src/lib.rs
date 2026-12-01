@@ -6,6 +6,7 @@ pub mod miner;
 pub mod net;
 pub mod p2pool;
 pub mod randomx;
+pub mod socks;
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::ffi::{c_int, c_void};
