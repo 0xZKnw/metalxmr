@@ -188,6 +188,7 @@ async function syncLoop() {
   state.syncRunning = true;
   let batch = 100;
   let found = false;
+  const pendingBefore = state.wallet?.pending_in;
   try {
     while (state.unlocked && state.node.status === "ok") {
       const started = performance.now();
@@ -206,6 +207,8 @@ async function syncLoop() {
     if (state.unlocked) state.sync.error = e.message;
   } finally {
     state.syncRunning = false;
+    // Un paiement est apparu dans le mempool, ou vient d'en sortir (miné ou abandonné).
+    if (state.wallet?.pending_in !== pendingBefore) found = true;
     refreshLive();
     // Un écran sans saisie en cours peut être redessiné pour montrer le paiement reçu.
     if (found && state.unlocked && state.route.name === "main" && ["home", "activity"].includes(state.route.tab)) render();
@@ -561,6 +564,7 @@ const TABS = {
         h("h2", {}, t("Solde", "Balance")),
         h("div", { class: "balance" }, h("b", { "data-live": "balance" }, state.wallet.balance), h("span", {}, "XMR")),
         h("div", { class: "small muted", "data-live": "unlocked", hidden: true }),
+        state.wallet.pending_in && state.wallet.pending_in !== "0" && h("div", { class: "small faint" }, `+${state.wallet.pending_in} XMR ${t("en route, en attente de confirmation", "incoming, waiting for confirmation")}`),
         state.wallet.pending_out !== "0" && h("div", { class: "small faint" }, `${state.wallet.pending_out} XMR ${t("de monnaie en attente", "of change pending")}`),
         h("div", { class: "progress", hidden: true }, h("div", { "data-live": "bar" })),
         nodeNotice()),

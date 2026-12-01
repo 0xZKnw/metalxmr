@@ -48,6 +48,9 @@ struct BalanceCard: View {
   }
 
   private var detail: String {
+    if model.wallet.pendingIn != "0" {
+      return t("+\(amt(model.wallet.pendingIn)) XMR en route · en attente de confirmation", "+\(amt(model.wallet.pendingIn)) XMR incoming · waiting for confirmation")
+    }
     if model.wallet.pendingOut != "0" { return t("Un envoi attend sa confirmation", "A payment is waiting for confirmation") }
     if model.wallet.unlocked != model.wallet.balance {
       return t("\(amt(model.wallet.unlocked)) XMR disponibles · le reste se débloque après 10 confirmations", "\(amt(model.wallet.unlocked)) XMR available · the rest unlocks after 10 confirmations")

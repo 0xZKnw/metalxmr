@@ -9,13 +9,15 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use curve25519_dalek::{EdwardsPoint, Scalar as DScalar};
+use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
 use monero_wallet::{
   address::{MoneroAddress, SubaddressIndex},
+  block::{Block, BlockHeader},
   extra::Extra,
   interface::prelude::*,
   ringct::RctType,
   send::{Change, SendError, SignableTransaction, TransactionKeys},
-  transaction::{Input, Timelock, Transaction},
+  transaction::{Input, Timelock, Transaction, TransactionPrefix},
   OutputWithDecoys, Scanner, WalletOutput, DEFAULT_LOCK_WINDOW,
 };
 
@@ -49,6 +51,12 @@ const MAX_EXTRAS: usize = 16;
 const MAX_EXTRA: usize = 512 << 10;
 /// Synchro verrouillée : dépenses gardées en mémoire au plus (64 octets chacune).
 const WATCHER_MAX_SPENDS: usize = 400_000;
+
+/// Transactions du mempool lues par appel à `sync_pool` (le nœud en sert 100 par requête) ; le
+/// reste est lu aux appels suivants.
+const POOL_BATCH: usize = 300;
+/// Taille de mempool acceptée : au-delà, la liste annoncée par le nœud est refusée.
+const POOL_MAX: usize = 100_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -151,6 +159,53 @@ pub struct Balance {
   pub unlocked: u64,
   /// Monnaie attendue de transactions envoyées mais pas encore minées.
   pub pending_out: u64,
+  /// Paiements reçus vus dans le mempool, pas encore minés (hors du total).
+  pub pending_in: u64,
+}
+
+/// Paiement reçu vu dans le mempool du nœud : affiché « en attente », jamais compté dans le solde
+/// ni dépensable. Gardé en mémoire seulement, et relu à chaque `sync_pool`.
+#[derive(Clone, Debug)]
+struct PoolTx {
+  hash: [u8; 32],
+  amount: u64,
+  subaddress: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PoolProgress {
+  /// Paiements en attente connus après cette lecture.
+  pub pending: usize,
+  /// Paiements découverts par cette lecture, et leur total en unités atomiques.
+  pub new_txs: usize,
+  pub received: u64,
+}
+
+/// Transactions en attente dans le mempool d'un nœud.
+pub trait ProvidesPool: Sync {
+  /// Identifiants de toutes les transactions du mempool.
+  fn pool_hashes(&self) -> impl Send + Future<Output = Result<Vec<[u8; 32]>>>;
+}
+
+impl<T: HttpTransport> ProvidesPool for MoneroDaemon<T> {
+  fn pool_hashes(&self) -> impl Send + Future<Output = Result<Vec<[u8; 32]>>> {
+    async move {
+      #[derive(Deserialize)]
+      struct Response {
+        status: String,
+        /// Absent quand le mempool est vide.
+        #[serde(default)]
+        tx_hashes: Vec<String>,
+      }
+      let res = self.rpc_call("get_transaction_pool_hashes", None, POOL_MAX * 32).await.map_err(node)?;
+      let res: Response = serde_json::from_str(&res).map_err(node)?;
+      if res.status != "OK" {
+        return Err(Error::Node(res.status.chars().filter(|c| !c.is_control()).take(80).collect()));
+      }
+      let unreadable = || Error::NodeMisbehaved(t("identifiant de transaction invalide", "invalid transaction id").into());
+      res.tx_hashes.iter().map(|hash| hash32(hash).ok_or_else(unreadable)).collect()
+    }
+  }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -296,6 +351,10 @@ pub struct Wallet {
   keys: Keys,
   scanner: Scanner,
   sealer: Sealer,
+  /// Paiements reçus en attente dans le mempool (voir `sync_pool`).
+  pool: Vec<PoolTx>,
+  /// Transactions du mempool déjà lues : elles ne sont pas redemandées au nœud.
+  pool_seen: HashSet<[u8; 32]>,
 }
 
 /// Synchronisation pendant que le wallet est verrouillé.
@@ -463,7 +522,7 @@ impl Wallet {
     };
     let mut scanner = Scanner::new(keys.view_pair());
     register_subaddresses(&mut scanner, state.subaddresses);
-    Ok(Wallet { state, keys, scanner, sealer })
+    Ok(Wallet { state, keys, scanner, sealer, pool: vec![], pool_seen: HashSet::new() })
   }
 
   fn fresh(keys: Keys, net: Net, password: &str, restore_height: u64) -> Result<Self> {
@@ -721,7 +780,8 @@ impl Wallet {
   }
 
   pub fn balance(&self) -> Balance {
-    let mut b = Balance { total: 0, unlocked: 0, pending_out: 0 };
+    let pending_in = self.pending_pool().fold(0u64, |acc, p| acc.saturating_add(p.amount));
+    let mut b = Balance { total: 0, unlocked: 0, pending_out: 0, pending_in };
     for o in &self.state.outputs {
       match &o.spent {
         // Sommes saturantes : un nœud hostile ne peut pas faire reboucler le solde affiché.
@@ -905,6 +965,91 @@ impl Wallet {
     self.expire_pending();
     let done = self.state.next_height > tip;
     Ok(SyncProgress { scanned: self.state.next_height, tip: tip + 1, done, new_outputs, received })
+  }
+
+  /// Paiements du mempool qui ne sont pas encore sur la chaîne scannée.
+  fn pending_pool(&self) -> impl Iterator<Item = &PoolTx> {
+    let mined: HashSet<[u8; 32]> = self.state.outputs.iter().filter_map(|o| hash32(&o.tx)).collect();
+    self.pool.iter().filter(move |p| !mined.contains(&p.hash))
+  }
+
+  /// Lit le mempool du nœud et retient les paiements destinés à ce wallet : ils apparaissent
+  /// dans l'historique sans hauteur (« en attente ») et dans `Balance::pending_in`, jusqu'à être
+  /// minés ou retirés du mempool. À appeler une fois le wallet à jour (`sync` terminé).
+  ///
+  /// Rien de ce qui est lu ici n'est enregistré dans le coffre ni compté dans le solde : un nœud
+  /// menteur peut au pire afficher, ou cacher, un paiement en attente.
+  ///
+  /// Vie privée : toutes les transactions du mempool sont demandées au nœud, pas seulement les
+  /// nôtres. Il ne peut donc pas en déduire lesquelles nous concernent.
+  pub async fn sync_pool<D: ProvidesPool + ProvidesTransactions>(&mut self, rpc: &D) -> Result<PoolProgress> {
+    let hashes = rpc.pool_hashes().await?;
+    if hashes.len() > POOL_MAX {
+      return Err(Error::NodeMisbehaved(t("mempool démesuré", "oversized mempool").into()));
+    }
+    let current: HashSet<[u8; 32]> = hashes.iter().copied().collect();
+    let mut asked = HashSet::new();
+    let fresh: Vec<[u8; 32]> =
+      hashes.into_iter().filter(|hash| !self.pool_seen.contains(hash) && asked.insert(*hash)).take(POOL_BATCH).collect();
+    let txs = if fresh.is_empty() {
+      vec![]
+    } else {
+      match rpc.pruned_transactions(&fresh).await {
+        Ok(txs) => txs,
+        // Une transaction a quitté le mempool entre les deux appels : on relira au prochain tour.
+        Err(TransactionsError::TransactionNotFound) => {
+          return Ok(PoolProgress { pending: self.pending_pool().count(), new_txs: 0, received: 0 });
+        }
+        Err(e) => return Err(node(e)),
+      }
+    };
+    if txs.len() != fresh.len() {
+      return Err(Error::NodeMisbehaved(t("nombre de transactions inattendu", "unexpected number of transactions").into()));
+    }
+    // Plus aucun appel au nœud à partir d'ici : abandonner ce futur avant laisse le wallet intact.
+
+    // Le scanner lit des blocs : les transactions du mempool lui sont présentées dans un bloc
+    // factice (transaction de minage vide, index de sortie sans objet puisque rien n'est gardé).
+    let miner = Transaction::V2 {
+      prefix: TransactionPrefix { additional_timelock: Timelock::None, inputs: vec![Input::Gen(0)], outputs: vec![], extra: vec![] },
+      proofs: None,
+    };
+    let header = BlockHeader { hardfork_version: 16, hardfork_signal: 16, timestamp: 0, previous: [0; 32], nonce: 0 };
+    let block = Block::new(header, miner, fresh.clone()).expect("transaction de minage à une entrée");
+    let outputs = self
+      .scanner
+      .scan(ScannableBlock { block, transactions: txs, output_index_for_first_ringct_output: Some(0) })
+      .map_err(|e| Error::NodeMisbehaved(e.to_string()))?
+      .ignore_additional_timelock();
+
+    self.pool.retain(|p| current.contains(&p.hash));
+    self.pool_seen.retain(|hash| current.contains(hash));
+    self.pool_seen.extend(fresh);
+
+    // Notre propre monnaie rendue n'est pas un paiement reçu ; une sortie déjà possédée (même
+    // image de clé, « burning bug ») ne compte pas deux fois.
+    let own_txs = self.own_txs();
+    let owned_images = self.owned_images();
+    let (mut new_txs, mut received) = (0, 0u64);
+    for out in outputs {
+      let hash = out.transaction();
+      if own_txs.contains(&hash) {
+        continue;
+      }
+      if self.keys.key_image(out.key(), out.key_offset()).is_some_and(|image| owned_images.contains_key(&h(image))) {
+        continue;
+      }
+      let amount = out.commitment().amount;
+      received = received.saturating_add(amount);
+      match self.pool.iter_mut().find(|p| p.hash == hash) {
+        Some(known) => known.amount = known.amount.saturating_add(amount),
+        None => {
+          new_txs += 1;
+          self.pool.push(PoolTx { hash, amount, subaddress: out.subaddress().map_or(0, |s| s.address()) });
+        }
+      }
+    }
+    Ok(PoolProgress { pending: self.pending_pool().count(), new_txs, received })
   }
 
   /// Prépare la synchronisation pendant le verrouillage (voir `Watcher`).
@@ -1396,6 +1541,25 @@ impl Wallet {
         }
       })
       .collect();
+    // Paiements reçus encore dans le mempool : sans hauteur, donc en tête.
+    entries.extend(self.pending_pool().map(|p| {
+      let tx = h(p.hash);
+      HistoryEntry {
+        amount: p.amount,
+        incoming: true,
+        fee: None,
+        dest: None,
+        dests: vec![],
+        height: None,
+        time: None,
+        confirmations: 0,
+        coinbase: false,
+        subaddress: Some(p.subaddress),
+        note: self.state.notes.get(&tx).cloned(),
+        has_proof: false,
+        tx,
+      }
+    }));
     entries.sort_by(|a, b| {
       b.height.unwrap_or(u64::MAX).cmp(&a.height.unwrap_or(u64::MAX)).then(a.tx.cmp(&b.tx))
     });
@@ -1511,6 +1675,35 @@ mod tests {
   }
 
   const PASSWORD: &str = "mot de passe d'essai";
+
+  #[test]
+  fn pool_payments_show_as_pending_outside_the_balance() {
+    let mut w = Wallet::create(Net::Stagenet, PASSWORD, 1_000, 1_796_146_548).unwrap();
+    w.pool.push(PoolTx { hash: [7; 32], amount: 250_000_000_000, subaddress: 2 });
+    let balance = w.balance();
+    assert_eq!((balance.total, balance.unlocked, balance.pending_in), (0, 0, 250_000_000_000));
+    let history = w.history();
+    assert_eq!(history.len(), 1);
+    assert!(history[0].incoming && history[0].height.is_none() && history[0].confirmations == 0);
+    assert_eq!((history[0].amount, history[0].subaddress), (250_000_000_000, Some(2)));
+
+    // Une fois la transaction minée et scannée, seule l'entrée confirmée reste.
+    w.state.outputs.push(Owned {
+      data: String::new(),
+      key_image: "aa".repeat(32),
+      amount: 250_000_000_000,
+      height: 1_000,
+      time: 0,
+      tx: h([7u8; 32]),
+      subaddress: 2,
+      lock: Lock::None,
+      spent: None,
+    });
+    assert_eq!(w.balance().pending_in, 0);
+    let history = w.history();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].height, Some(1_000));
+  }
 
   #[test]
   fn labels_notes_and_contacts_live_in_the_vault() {

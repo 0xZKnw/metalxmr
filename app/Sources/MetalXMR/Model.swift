@@ -8,6 +8,8 @@ struct WalletInfo {
   var balance = "0"
   var unlocked = "0"
   var pendingOut = "0"
+  /// Paiements reçus vus dans le mempool, pas encore minés (hors du solde).
+  var pendingIn = "0"
   var scannedHeight = 0
   /// Hauteur où le scan a commencé (création ou restauration du wallet).
   var restoreHeight = 0
@@ -21,6 +23,7 @@ struct WalletInfo {
     balance = d["balance"] as? String ?? "0"
     unlocked = d["unlocked"] as? String ?? "0"
     pendingOut = d["pending_out"] as? String ?? "0"
+    pendingIn = d["pending_in"] as? String ?? "0"
     scannedHeight = d["scanned_height"] as? Int ?? 0
     restoreHeight = d["restore_height"] as? Int ?? 0
     viewOnly = d["view_only"] as? Bool ?? false
@@ -826,6 +829,10 @@ final class AppModel: ObservableObject {
           // rattrapage de l'historique.
           if let received = res["received"] as? String, received != "0", self.syncRemaining < 30 {
             self.notify(t("Paiement reçu", "Payment received"), "+\(amt(received)) XMR")
+          }
+          // Paiement vu dans le mempool : annoncé dès son arrivée, avant d'être miné.
+          if let incoming = res["pool_received"] as? String, incoming != "0" {
+            self.notify(t("Paiement en route", "Incoming payment"), t("+\(amt(incoming)) XMR, en attente de confirmation", "+\(amt(incoming)) XMR, waiting for confirmation"))
           }
         } catch {
           if Task.isCancelled { return }

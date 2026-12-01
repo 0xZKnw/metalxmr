@@ -148,6 +148,7 @@ fn info(w: &Wallet) -> Value {
     "balance": format_xmr(b.total),
     "unlocked": format_xmr(b.unlocked),
     "pending_out": format_xmr(b.pending_out),
+    "pending_in": format_xmr(b.pending_in),
     "scanned_height": w.scanned_height(),
     "restore_height": w.restore_height(),
     "view_only": w.is_view_only(),
@@ -273,8 +274,15 @@ async fn handle(cmd: &str, req: &Value) -> R {
       let mut w = take_wallet()?;
       let before = w.scanned_height();
       let res = w.sync(&d, max).await.map_err(|e| e.to_string());
+      // Wallet à jour : lecture du mempool, pour afficher les paiements pas encore minés. Au
+      // mieux : une erreur du nœud ici ne fait pas échouer la synchronisation.
+      let mut pool_received = 0;
+      if res.as_ref().is_ok_and(|p| p.done) {
+        pool_received = w.sync_pool(&d).await.map_or(0, |p| p.received);
+      }
       let out = res.and_then(|p| {
         let mut out = json!(p);
+        out["pool_received"] = json!(format_xmr(pool_received));
         out["wallet"] = info(&w);
         if w.scanned_height() != before {
           out["vault"] = json!(vault(&w)?);

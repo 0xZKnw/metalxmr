@@ -320,6 +320,7 @@ fn wallet_info(w: &Wallet) -> Value {
     "balance": format_xmr(b.total),
     "unlocked": format_xmr(b.unlocked),
     "pending_out": format_xmr(b.pending_out),
+    "pending_in": format_xmr(b.pending_in),
     "scanned_height": w.scanned_height(),
     "restore_height": w.restore_height(),
     "view_only": w.is_view_only(),
@@ -992,9 +993,21 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
       if wallet.scanned_height() != before {
         save(wallet, path)?;
       }
+      // Wallet à jour : on regarde aussi le mempool, pour afficher les paiements pas encore
+      // minés. Au mieux : une erreur du nœud ici ne fait pas échouer la synchronisation.
+      let mut pool_received = 0;
+      if progress.done {
+        let daemon = app.daemon().await?;
+        tokio::select! {
+          biased;
+          _ = cancel.changed() => return Err(locked_message().into()),
+          res = wallet.sync_pool(&daemon) => pool_received = res.map_or(0, |p| p.received),
+        }
+      }
       Ok(json!({
         "scanned": progress.scanned, "tip": progress.tip, "done": progress.done,
         "new_outputs": progress.new_outputs, "received": format_xmr(progress.received),
+        "pool_received": format_xmr(pool_received),
         "wallet": wallet_info(wallet),
       }))
     }
