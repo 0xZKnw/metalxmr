@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
   blocks::ParallelBlocks,
+  p2pool::{self, P2Pool},
   fetch,
   miner::{self, Miner, Profile},
   net::{self, Endpoint, NodeTransport, Tor},
@@ -75,6 +76,8 @@ pub struct App {
   wallet: AsyncMutex<Option<(Wallet, PathBuf)>>,
   prepared: AsyncMutex<Option<PreparedSend>>,
   miner: Mutex<Option<Miner>>,
+  /// P2Pool embarqué (voir `p2pool`), lancé avec le minage quand le pool est local.
+  p2pool: Mutex<Option<P2Pool>>,
   /// Client Tor réservé aux mises à jour (circuits séparés du nœud et du pool).
   tor_updates: Mutex<Option<Tor>>,
   /// Octets reçus par le téléchargement de mise à jour en cours.
@@ -115,6 +118,7 @@ fn app() -> &'static App {
     wallet: AsyncMutex::new(None),
     prepared: AsyncMutex::new(None),
     miner: Mutex::new(None),
+    p2pool: Mutex::new(None),
     tor_updates: Mutex::new(None),
     download_progress: AtomicU64::new(0),
     lock_epoch: tokio::sync::watch::channel(0).0,
@@ -446,6 +450,36 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
     // Réservé aux tests : vérifie qu'une panique du moteur est rattrapée à la frontière C.
     #[cfg(test)]
     "test_panic" => panic!("panique de test"),
+
+    // P2Pool : `binary` vient de l'app (Contents/MacOS/p2pool), `wallet` est l'adresse principale
+    // mainnet qui reçoit les gains. Relancer remplace l'instance en cours.
+    "p2pool_start" => {
+      let binary = PathBuf::from(s(req, "binary")?);
+      let wallet = s(req, "wallet")?.to_owned();
+      let dir = app.dir()?.join("p2pool");
+      let old = locked(&app.p2pool).take();
+      let started = tokio::task::spawn_blocking(move || {
+        drop(old);
+        P2Pool::start(&binary, &wallet, &dir, &p2pool::default_nodes())
+      })
+      .await
+      .map_err(|e| e.to_string())??;
+      *locked(&app.p2pool) = Some(started);
+      Ok(json!({ "stratum": p2pool::STRATUM }))
+    }
+
+    "p2pool_stop" => {
+      let old = locked(&app.p2pool).take();
+      if let Some(old) = old {
+        tokio::task::spawn_blocking(move || old.stop()).await.map_err(|e| e.to_string())?;
+      }
+      Ok(json!({}))
+    }
+
+    "p2pool_stats" => Ok(match locked(&app.p2pool).as_mut() {
+      Some(p) => p.stats(),
+      None => json!({ "running": false, "status": "stopped" }),
+    }),
 
     "miner_stats" => Ok(match locked(&app.miner).as_ref() {
       Some(m) => json!(m.stats()),

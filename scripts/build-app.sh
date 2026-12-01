@@ -29,6 +29,18 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/MetalXMR"
 cp app/Icon/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+
+# P2Pool (GPL-3.0) : binaire officiel vérifié (voir fetch-p2pool.sh), lancé par l'app pour miner
+# sur la sidechain nano. Sa licence et l'adresse de son code source accompagnent le binaire.
+P2POOL_DIR="$(./scripts/fetch-p2pool.sh)"
+cp "$P2POOL_DIR/p2pool" "$APP/Contents/MacOS/p2pool"
+mkdir -p "$APP/Contents/Resources/p2pool"
+cp "$P2POOL_DIR/LICENSE" "$APP/Contents/Resources/p2pool/LICENSE"
+cat > "$APP/Contents/Resources/p2pool/SOURCE.txt" <<SRC
+P2Pool $(basename "$P2POOL_DIR" | sed 's/^p2pool-//'), by SChernykh, GPL-3.0 (see LICENSE).
+Unmodified official macOS aarch64 build. Source code:
+https://github.com/SChernykh/p2pool/releases/tag/$(basename "$P2POOL_DIR" | sed 's/^p2pool-//')
+SRC
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -69,5 +81,7 @@ cat > build/MetalXMR.entitlements <<'ENT'
 </dict>
 </plist>
 ENT
+# Exécutables imbriqués d'abord (P2Pool vérifie les parts avec RandomX, d'où le même allow-jit).
+codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements build/MetalXMR.entitlements "$APP/Contents/MacOS/p2pool"
 codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements build/MetalXMR.entitlements "$APP"
 echo "OK : $APP"

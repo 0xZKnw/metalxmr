@@ -106,7 +106,7 @@ restored. Log: `~/Library/Logs/MetalXMR/updater.log`.
 - [x] Touch ID unlock (Secure Enclave)
 - [x] Automatic updates (signed, through Tor)
 - [ ] Send and receive verified end to end with real stagenet funds
-- [ ] Bundle and manage P2Pool from the app
+- [x] Bundle and manage P2Pool from the app (nano sidechain, remote ZMQ nodes)
 - [ ] Browser extension UI
 
 ## License

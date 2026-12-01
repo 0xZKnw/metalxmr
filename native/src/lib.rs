@@ -4,6 +4,7 @@ pub mod ffi;
 pub mod fetch;
 pub mod miner;
 pub mod net;
+pub mod p2pool;
 pub mod randomx;
 
 use std::alloc::{GlobalAlloc, Layout, System};

@@ -46,6 +46,37 @@ struct TxEntry: Identifiable {
   }
 }
 
+/// État de P2Pool embarqué (voir native/src/p2pool.rs).
+struct P2PoolStats {
+  var running = false
+  /// stopped, syncing (sidechain en cours de synchro), ready, exited.
+  var status = "stopped"
+  var message = ""
+  var peers = 0
+  var sharesFound = 0
+  var sharesFailed = 0
+  var currentEffort = 0.0
+  var rewardSharePercent = 0.0
+  var poolHashrate = 0.0
+  var poolMiners = 0
+  var poolBlocksFound = 0
+
+  init() {}
+  init(_ d: [String: Any]) {
+    running = d["running"] as? Bool ?? false
+    status = d["status"] as? String ?? "stopped"
+    message = [d["message"] as? String, d["log"] as? String].compactMap { $0 }.joined(separator: " · ")
+    peers = d["peers"] as? Int ?? 0
+    sharesFound = d["shares_found"] as? Int ?? 0
+    sharesFailed = d["shares_failed"] as? Int ?? 0
+    currentEffort = d["current_effort"] as? Double ?? 0
+    rewardSharePercent = d["reward_share_percent"] as? Double ?? 0
+    poolHashrate = d["pool_hashrate"] as? Double ?? 0
+    poolMiners = d["pool_miners"] as? Int ?? 0
+    poolBlocksFound = d["pool_blocks_found"] as? Int ?? 0
+  }
+}
+
 struct MinerStats {
   var running = false
   var paused = false
@@ -134,6 +165,7 @@ final class AppModel: ObservableObject {
   @Published var syncRate: Double = 0
   @Published var miner = MinerStats()
   @Published var minerError: String?
+  @Published var p2pool = P2PoolStats()
   @Published var cpuInfo = ""
   @Published var cores = (p: 0, e: 0)
 
@@ -242,6 +274,13 @@ final class AppModel: ObservableObject {
   }
 
   var minerStatusText: String {
+    // P2Pool synchronise sa sidechain avant d'accepter le mineur (une à deux minutes).
+    if usesP2Pool, p2pool.status == "syncing", ["connecting", "retrying"].contains(miner.status) {
+      return t("Synchronisation de P2Pool (1 à 2 min)…", "P2Pool is syncing (1 to 2 min)…")
+    }
+    if usesP2Pool, p2pool.status == "exited" {
+      return p2pool.message.isEmpty ? t("P2Pool s'est arrêté", "P2Pool stopped") : p2pool.message
+    }
     switch miner.status {
     case "connecting": return t("Connexion au pool…", "Connecting to the pool…")
     case "dataset": return t("Préparation du dataset (~10 s)…", "Preparing the dataset (~10 s)…")
@@ -556,8 +595,14 @@ final class AppModel: ObservableObject {
 
   // MARK: Minage
 
+  /// Le pool configuré est P2Pool embarqué (127.0.0.1:3333, la valeur par défaut).
+  var usesP2Pool: Bool {
+    ["127.0.0.1:3333", "localhost:3333"].contains(pool.trimmingCharacters(in: .whitespaces).lowercased())
+  }
+
   func startMiner() async {
     do {
+      if usesP2Pool { try await startP2Pool() }
       let user = wallet.address.isEmpty ? "x" : wallet.address
       miner = MinerStats(try await Core.call("miner_start", ["pool": pool, "user": user, "profile": profile]))
       minerError = nil
@@ -566,9 +611,30 @@ final class AppModel: ObservableObject {
     }
   }
 
+  /// Lance P2Pool (sidechain nano) avec l'adresse principale du wallet ouvert.
+  private func startP2Pool() async throws {
+    guard net == "mainnet" else {
+      throw CoreError(message: t(
+        "P2Pool n'existe que sur mainnet. Sur stagenet, indiquez un pool de test ci-dessous.",
+        "P2Pool only exists on mainnet. On stagenet, enter a test pool below."))
+    }
+    guard !wallet.address.isEmpty else {
+      throw CoreError(message: t(
+        "Déverrouillez le portefeuille : P2Pool verse les gains à son adresse principale.",
+        "Unlock the wallet: P2Pool pays to its main address."))
+    }
+    guard let binary = Bundle.main.url(forAuxiliaryExecutable: "p2pool") else {
+      throw CoreError(message: t("P2Pool est absent de l'app.", "P2Pool is missing from the app."))
+    }
+    try await Core.call("p2pool_start", ["binary": binary.path, "wallet": wallet.address])
+    p2pool = P2PoolStats(["running": true, "status": "syncing"])
+  }
+
   func stopMiner() async {
     _ = try? await Core.call("miner_stop")
+    _ = try? await Core.call("p2pool_stop")
     miner = MinerStats()
+    p2pool = P2PoolStats()
   }
 
   private func startMinerLoop() {
@@ -586,6 +652,7 @@ final class AppModel: ObservableObject {
           _ = try? await Core.call("miner_pause", ["paused": shouldPause])
         }
         if let s = try? await Core.call("miner_stats") { self.miner = MinerStats(s) }
+        if self.p2pool.running, let s = try? await Core.call("p2pool_stats") { self.p2pool = P2PoolStats(s) }
       }
     }
   }
@@ -609,6 +676,12 @@ final class AppModel: ObservableObject {
 
   private func installLockTriggers() {
     guard observers.isEmpty else { return }
+    // Fermeture de l'app : P2Pool et le mineur s'arrêtent avec elle.
+    observers.append(
+      NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+        Core.callBlocking("miner_stop")
+        Core.callBlocking("p2pool_stop")
+      })
     let lockNow: @Sendable (Notification) -> Void = { [weak self] _ in
       Task { @MainActor in await self?.lock() }
     }

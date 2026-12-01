@@ -286,6 +286,10 @@ struct MiningView: View {
       }
       ErrorText(text: model.minerError)
 
+      if model.usesP2Pool && model.p2pool.running {
+        P2PoolCard()
+      }
+
       HStack(alignment: .top, spacing: 18) {
         Card {
           VStack(alignment: .leading, spacing: 14) {
@@ -306,7 +310,7 @@ struct MiningView: View {
           VStack(alignment: .leading, spacing: 12) {
             Text("Pool").font(.system(size: 15, weight: .medium))
             TextField(t("hôte:port", "host:port"), text: $model.pool).field().disabled(model.miner.running)
-            Text(t("Par défaut : P2Pool sur ce Mac (127.0.0.1:3333), pool décentralisé sans frais ni tiers de confiance. Un pool distant est joint via Tor et doit être en .onion ou tls://.", "Default: P2Pool on this Mac (127.0.0.1:3333), a decentralized pool with no fees and no trusted third party. A remote pool is reached through Tor and must be .onion or tls://."))
+            Text(t("Par défaut : P2Pool intégré (127.0.0.1:3333), lancé avec le minage sur la sidechain nano, faite pour les petits hashrates. Pool décentralisé, sans frais ni tiers de confiance : les gains arrivent directement à l'adresse principale du portefeuille, qui est publique sur la sidechain. Un pool distant est joint via Tor et doit être en .onion ou tls://.", "Default: built-in P2Pool (127.0.0.1:3333), started with mining on the nano sidechain, made for small hashrates. Decentralized, no fees, no trusted third party: rewards go straight to the wallet's main address, which is public on the sidechain. A remote pool is reached through Tor and must be .onion or tls://."))
               .caption()
             Text(t("\(model.cores.p) cœurs performants · \(model.cores.e) efficaces · \(model.cpuInfo)", "\(model.cores.p) performance cores · \(model.cores.e) efficiency · \(model.cpuInfo)"))
               .font(.system(size: 12)).foregroundStyle(Theme.tertiary)
@@ -324,6 +328,56 @@ struct MiningView: View {
     case "max": t("Les \(model.cores.p + model.cores.e) cœurs à fond : environ 4 100 H/s sur un M5, avec de la chauffe.", "All \(model.cores.p + model.cores.e) cores flat out: about 4,100 H/s on an M5, with some heat.")
     default: t("\(model.cores.p) cœurs performants : le meilleur compromis, environ 2 400 H/s sur un M5.", "\(model.cores.p) performance cores: the best trade-off, about 2,400 H/s on an M5.")
     }
+  }
+
+  private func stat(_ label: String, _ value: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(label).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+      Text(value).font(.system(size: 16, weight: .medium)).monospacedDigit()
+    }
+  }
+}
+
+/// P2Pool intégré : état de la sidechain et part du prochain bloc.
+struct P2PoolCard: View {
+  @EnvironmentObject var model: AppModel
+
+  var body: some View {
+    let p = model.p2pool
+    Card {
+      VStack(alignment: .leading, spacing: 14) {
+        HStack(spacing: 10) {
+          Image(systemName: p.status == "ready" ? "point.3.connected.trianglepath.dotted" : "arrow.triangle.2.circlepath")
+            .foregroundStyle(p.status == "ready" ? Theme.good : Theme.secondary)
+          Text("P2Pool nano").font(.system(size: 15, weight: .medium))
+          Text(statusText).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+          Spacer()
+        }
+        HStack(alignment: .top, spacing: 28) {
+          stat(t("Parts trouvées", "Shares found"), "\(p.sharesFound)")
+          stat(t("Part du prochain bloc", "Share of next block"), String(format: "%.3f %%", locale: L10n.locale, p.rewardSharePercent))
+          stat(t("Effort en cours", "Current effort"), String(format: "%.0f %%", locale: L10n.locale, p.currentEffort))
+          stat(t("Pairs", "Peers"), "\(p.peers)")
+          stat(t("Sidechain", "Sidechain"), p.poolHashrate > 0 ? "\(hashrate(p.poolHashrate)) · \(p.poolMiners) \(t("mineurs", "miners"))" : "—")
+        }
+        Text(t(
+          "Une part est trouvée en moyenne toutes les quelques heures à ~4 kH/s ; elle compte environ 18 h. Les gains arrivent dans le portefeuille quand la sidechain trouve un bloc Monero, puis se débloquent après 60 confirmations.",
+          "A share is found every few hours on average at ~4 kH/s; it counts for about 18 h. Rewards reach the wallet when the sidechain finds a Monero block, and unlock after 60 confirmations."))
+          .caption()
+      }
+    }
+  }
+
+  private var statusText: String {
+    switch model.p2pool.status {
+    case "ready": t("connecté à la sidechain", "connected to the sidechain")
+    case "exited": model.p2pool.message
+    default: t("synchronisation…", "syncing…")
+    }
+  }
+
+  private func hashrate(_ h: Double) -> String {
+    h >= 1e6 ? String(format: "%.1f MH/s", locale: L10n.locale, h / 1e6) : String(format: "%.0f kH/s", locale: L10n.locale, h / 1e3)
   }
 
   private func stat(_ label: String, _ value: String) -> some View {

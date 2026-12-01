@@ -13,6 +13,15 @@ struct CoreError: LocalizedError {
 enum Core {
   private static let queue = DispatchQueue(label: "metalxmr.core", qos: .userInitiated, attributes: .concurrent)
 
+  /// Appel synchrone sans secret, pour la fermeture de l'app : arrête P2Pool et le mineur avant
+  /// que le processus ne disparaisse (un P2Pool orphelin continuerait sinon à tourner).
+  static func callBlocking(_ cmd: String) {
+    guard let data = try? JSONSerialization.data(withJSONObject: ["cmd": cmd]),
+      let request = String(data: data, encoding: .utf8)
+    else { return }
+    request.withCString { if let out = metalxmr_call($0) { metalxmr_free(out) } }
+  }
+
   @discardableResult
   static func call(_ cmd: String, _ params: [String: Any] = [:]) async throws -> [String: Any] {
     let value = try await callAny(cmd, params)
