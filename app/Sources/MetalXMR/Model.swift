@@ -135,6 +135,53 @@ final class AppModel: ObservableObject {
   @Published var pauseOnBattery: Bool = UserDefaults.standard.object(forKey: "pauseOnBattery") as? Bool ?? true {
     didSet { UserDefaults.standard.set(pauseOnBattery, forKey: "pauseOnBattery") }
   }
+  /// Touch ID souhaité (activé par défaut quand le Mac le permet).
+  @Published var touchIDWanted: Bool = UserDefaults.standard.object(forKey: "touchID") as? Bool ?? true {
+    didSet {
+      UserDefaults.standard.set(touchIDWanted, forKey: "touchID")
+      if !touchIDWanted { Biometrics.remove(dir: dataDir, net: net) }
+      refreshTouchID()
+    }
+  }
+  /// Touch ID prêt pour le réseau courant.
+  @Published private(set) var touchIDReady = false
+  let touchIDAvailable = Biometrics.available
+
+  func refreshTouchID() {
+    touchIDReady = touchIDAvailable && touchIDWanted && Biometrics.isEnrolled(dataDir, net)
+  }
+
+  /// Après une saisie réussie du mot de passe, l'enregistre derrière Touch ID si souhaité.
+  private func enrollTouchID(_ password: String) {
+    guard touchIDAvailable, touchIDWanted, !Biometrics.isEnrolled(dataDir, net) else { return }
+    try? Biometrics.enroll(password: password, dir: dataDir, net: net)
+    refreshTouchID()
+  }
+
+  /// Déverrouille par empreinte. Renvoie une erreur à afficher, ou nil (succès ou annulation).
+  func unlockWithTouchID() async -> String? {
+    #if DEMO
+      return nil
+    #endif
+    do {
+      let password = try await Biometrics.unlock(dir: dataDir, net: net)
+      do {
+        try await unlock(password: password, enroll: false)
+        return nil
+      } catch {
+        // Le mot de passe a changé depuis l'enregistrement : on oublie l'ancien.
+        Biometrics.remove(dir: dataDir, net: net)
+        refreshTouchID()
+        return t("Touch ID n'est plus à jour : entrez le mot de passe.", "Touch ID is out of date: enter your password.")
+      }
+    } catch Biometrics.Failure.cancelled {
+      return nil
+    } catch {
+      refreshTouchID()
+      return error.localizedDescription
+    }
+  }
+
   @Published var autoLockMinutes: Int = UserDefaults.standard.object(forKey: "autoLock") as? Int ?? 5 {
     didSet { UserDefaults.standard.set(autoLockMinutes, forKey: "autoLock") }
   }
@@ -201,6 +248,7 @@ final class AppModel: ObservableObject {
       phase = .starting(t("Connexion à un nœud Monero via Tor…", "Connecting to a Monero node through Tor…"))
       try await connectNode()
       let exists = try await Core.call("wallet_exists", ["net": net])["exists"] as? Bool ?? false
+      refreshTouchID()
       phase = exists ? .locked : .onboarding
       installLockTriggers()
       startMinerLoop()
@@ -234,6 +282,10 @@ final class AppModel: ObservableObject {
         miner = MinerStats(["running": true, "status": "mining", "threads": 4, "hashrate_10s": 2431.0, "hashrate_60s": 2418.0, "accepted": 12, "height": 2_262_590])
       }
       phase = .ready
+      if ProcessInfo.processInfo.environment["METALXMR_DEMO_LOCKED"] != nil {
+        touchIDReady = true
+        phase = .locked
+      }
     }
   #endif
 
@@ -261,6 +313,7 @@ final class AppModel: ObservableObject {
     do {
       try await connectNode()
       let exists = try await Core.call("wallet_exists", ["net": net])["exists"] as? Bool ?? false
+      refreshTouchID()
       phase = exists ? .locked : .onboarding
     } catch {
       phase = .failed(error.localizedDescription)
@@ -272,6 +325,7 @@ final class AppModel: ObservableObject {
   func create(password: String) async throws -> String {
     let res = try await Core.call("wallet_create", ["net": net, "password": password])
     wallet = WalletInfo(res)
+    enrollTouchID(password)
     return res["mnemonic"] as? String ?? ""
   }
 
@@ -279,11 +333,13 @@ final class AppModel: ObservableObject {
     let res = try await Core.call(
       "wallet_restore", ["net": net, "password": password, "mnemonic": mnemonic, "restore_height": height])
     wallet = WalletInfo(res)
+    enrollTouchID(password)
     enter()
   }
 
-  func unlock(password: String) async throws {
+  func unlock(password: String, enroll: Bool = true) async throws {
     wallet = WalletInfo(try await Core.call("wallet_open", ["net": net, "password": password]))
+    if enroll { enrollTouchID(password) }
     enter()
   }
 

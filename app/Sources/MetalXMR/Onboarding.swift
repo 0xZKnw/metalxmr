@@ -138,25 +138,72 @@ struct UnlockView: View {
   @State private var password = ""
   @State private var busy = false
   @State private var error: String?
+  @State private var showPassword = false
   @FocusState private var focused: Bool
+
+  private var usePassword: Bool { showPassword || !model.touchIDReady }
 
   var body: some View {
     VStack(spacing: 18) {
       Logo(size: 44)
       Text(t("Bon retour", "Welcome back")).font(.system(size: 32, weight: .semibold)).padding(.top, 6)
       Text(model.net == "mainnet" ? "Wallet" : "Wallet · stagenet").font(.system(size: 17)).foregroundStyle(Theme.secondary)
-      SecureField(t("Mot de passe", "Password"), text: $password)
-        .field()
-        .focused($focused)
-        .onSubmit { Task { await unlock() } }
+
+      if usePassword {
+        SecureField(t("Mot de passe", "Password"), text: $password)
+          .field()
+          .focused($focused)
+          .onSubmit { Task { await unlock() } }
+          .padding(.top, 14)
+        ErrorText(text: error)
+        Button(busy ? t("Déverrouillage…", "Unlocking…") : t("Déverrouiller", "Unlock")) { Task { await unlock() } }
+          .buttonStyle(.pill).disabled(password.isEmpty || busy)
+        if model.touchIDReady {
+          Button { showPassword = false; Task { await touchID() } } label: {
+            Label(t("Utiliser Touch ID", "Use Touch ID"), systemImage: "touchid")
+          }
+          .buttonStyle(.pillSecondary)
+        }
+      } else {
+        Button { Task { await touchID() } } label: {
+          Image(systemName: "touchid")
+            .font(.system(size: 46, weight: .light))
+            .foregroundStyle(busy ? Theme.tertiary : Theme.accent)
+            .frame(width: 96, height: 96)
+            .background(Theme.control, in: Circle())
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.08)))
+            .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .disabled(busy)
         .padding(.top, 14)
-      ErrorText(text: error)
-      Button(busy ? t("Déverrouillage…", "Unlocking…") : t("Déverrouiller", "Unlock")) { Task { await unlock() } }
-        .buttonStyle(.pill).disabled(password.isEmpty || busy)
+        Text(t("Posez votre doigt sur Touch ID", "Place your finger on Touch ID"))
+          .font(.system(size: 15)).foregroundStyle(Theme.secondary)
+        ErrorText(text: error)
+        Button(t("Utiliser le mot de passe", "Use password")) { showPassword = true }
+          .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+          .padding(.top, 4)
+      }
     }
     .frame(maxWidth: 340)
     .padding(30)
-    .onAppear { focused = true }
+    .onAppear {
+      focused = true
+      // À l'ouverture (et après un verrouillage), l'empreinte est demandée d'emblée.
+      if model.touchIDReady, NSApp.isActive { Task { await touchID() } }
+    }
+    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+      if model.touchIDReady, !usePassword, !busy { Task { await touchID() } }
+    }
+    .onChange(of: showPassword) { _, now in if now { focused = true } }
+  }
+
+  private func touchID() async {
+    guard !busy else { return }
+    busy = true
+    defer { busy = false }
+    error = await model.unlockWithTouchID()
+    if error != nil, !model.touchIDReady { showPassword = true }
   }
 
   private func unlock() async {

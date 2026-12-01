@@ -333,6 +333,17 @@ struct SettingsView: View {
         }
         Card {
           VStack(alignment: .leading, spacing: 12) {
+            Toggle(isOn: $model.touchIDWanted) {
+              Label(t("Déverrouiller avec Touch ID", "Unlock with Touch ID"), systemImage: "touchid")
+                .font(.system(size: 15, weight: .medium))
+            }
+            .toggleStyle(.switch).tint(Theme.good)
+            .disabled(!model.touchIDAvailable)
+            Text(touchIDHelp).caption()
+          }
+        }
+        Card {
+          VStack(alignment: .leading, spacing: 12) {
             Text(t("Verrouillage automatique", "Auto-lock")).font(.system(size: 15, weight: .medium))
             Segments(selection: $model.autoLockMinutes, options: [(1, "1 min"), (5, "5 min"), (15, "15 min"), (0, t("Jamais", "Never"))])
             Text(t("Le portefeuille se verrouille aussi dès que l'écran se met en veille ou que la session est verrouillée. Les clés sont alors effacées de la mémoire.", "The wallet also locks as soon as the display sleeps or the session is locked. Keys are then wiped from memory."))
@@ -358,6 +369,22 @@ struct SettingsView: View {
     }
     .onAppear { node = model.customNode }
     .onDisappear { words = [] }
+  }
+
+  private var touchIDHelp: String {
+    if !model.touchIDAvailable {
+      return t(
+        "Touch ID n'est pas disponible sur ce Mac (pas de capteur ou aucune empreinte enregistrée).",
+        "Touch ID is not available on this Mac (no sensor or no fingerprint enrolled).")
+    }
+    if model.touchIDWanted && !model.touchIDReady {
+      return t(
+        "S'activera au prochain déverrouillage par mot de passe.",
+        "Will turn on the next time you unlock with your password.")
+    }
+    return t(
+      "Le mot de passe est chiffré par une clé du Secure Enclave que seule votre empreinte débloque. Ajouter ou retirer une empreinte désactive Touch ID jusqu'au prochain mot de passe.",
+      "Your password is encrypted with a Secure Enclave key that only your fingerprint unlocks. Adding or removing a fingerprint turns Touch ID off until you next enter your password.")
   }
 
   private func useNode() async {

@@ -17,6 +17,9 @@ English and French.
   `localhost`; remote nodes must use TLS.
 - **Secure storage**: the wallet is an encrypted vault (Argon2id + XChaCha20-Poly1305, header
   authenticated), written atomically with `0600` permissions and excluded from backups.
+- **Touch ID unlock**: the vault password is encrypted with a Secure Enclave key that only your
+  fingerprint can use (`biometryCurrentSet`: adding or removing a fingerprint invalidates it).
+  Works with a locally signed build, no Apple Developer account needed. Password fallback.
 - **Auto-lock** after inactivity, when the display sleeps or the session locks; keys are wiped
   from memory. The secret phrase is hidden from screenshots while displayed.
 - **Miner**: RandomX with the ARM64 JIT and hardware AES, full 2 GiB dataset built on all cores,
@@ -64,9 +67,9 @@ cargo run --release -p metalxmr-native --example e2e /tmp/metalxmr-e2e
 - [x] Wallet core, encrypted vault, Tor transport, stagenet sync
 - [x] RandomX miner, profiles, battery and thermal pauses
 - [x] English / French interface
+- [x] Touch ID unlock (Secure Enclave)
 - [ ] Send and receive verified end to end with real stagenet funds
 - [ ] Bundle and manage P2Pool from the app
-- [ ] Touch ID unlock (needs a signed build)
 - [ ] Browser extension UI
 
 ## License
