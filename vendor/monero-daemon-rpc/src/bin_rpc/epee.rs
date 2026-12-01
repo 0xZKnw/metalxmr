@@ -284,11 +284,9 @@ pub(super) fn extract_blocks_from_blocks_bin(
 
                     https://github.com/monero-project/monero/issues/10120
                   */
-                  if matches!(transaction, Transaction::V2 { proofs: Some(_), .. }) &&
-                    (prunable_hash.is_none() || (prunable_hash == Some([0; 32])))
-                  {
-                    return Ok(None);
-                  }
+                  // MetalXMR : au lieu d'abandonner `get_blocks.bin` (deux à trois requêtes par
+                  // bloc ensuite), on garde la transaction sans hash vérifiable, comme `wallet2`.
+                  let prunable_hash = prunable_hash.filter(|hash| hash != &[0; 32]);
 
                   let transaction =
                     PrunedTransactionWithPrunableHash::new(transaction, prunable_hash).ok_or_else(

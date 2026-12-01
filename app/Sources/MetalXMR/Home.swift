@@ -163,7 +163,11 @@ struct ConnectionCard: View {
           Text(detail).caption()
         } else {
           header(icon: "shield.lefthalf.filled", tint: Theme.good, title: t("Connexion protégée", "Protected connection"))
-          Text(t("Tout le trafic passe par Tor : le nœud ne voit ni votre adresse IP, ni vos clés, ni vos montants.", "All traffic goes through Tor: the node never sees your IP address, your keys or your amounts.")).caption()
+          if model.directSync {
+            Text(t("Envois et mises à jour passent par Tor ; les blocs sont téléchargés en direct (synchronisation rapide). Le nœud ne voit ni vos clés, ni vos adresses, ni vos montants.", "Payments and updates go through Tor; blocks are downloaded directly (fast sync). The node never sees your keys, addresses or amounts.")).caption()
+          } else {
+            Text(t("Tout le trafic passe par Tor : le nœud ne voit ni votre adresse IP, ni vos clés, ni vos montants.", "All traffic goes through Tor: the node never sees your IP address, your keys or your amounts.")).caption()
+          }
         }
       }
     }

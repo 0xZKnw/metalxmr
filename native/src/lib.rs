@@ -1,4 +1,5 @@
 pub mod app;
+pub mod blocks;
 pub mod ffi;
 pub mod fetch;
 pub mod miner;

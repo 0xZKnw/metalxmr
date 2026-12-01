@@ -2272,6 +2272,7 @@ name = "metalxmr-native"
 version = "0.1.0"
 dependencies = [
  "arti-client",
+ "futures",
  "hex",
  "http-body-util",
  "hyper",
@@ -2405,8 +2406,6 @@ dependencies = [
 [[package]]
 name = "monero-daemon-rpc"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "18939785564c3af3bb6a0fc8441f377be008379137aaed7f8479d661c419ca77"
 dependencies = [
  "hex",
  "monero-address",
@@ -2443,8 +2442,6 @@ checksum = "09336a22dbc9c5f34106c5499c944a81e35f2c03e007263a69084bfc7c47d691"
 [[package]]
 name = "monero-interface"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b126530c30a9d7c6a21e35899d569151a645768f0b15dee3f8190bd6edeba55"
 dependencies = [
  "hex",
  "monero-oxide",

@@ -359,6 +359,13 @@ struct SettingsView: View {
             ErrorText(text: nodeError)
             Text(t("Le nœud ne voit jamais vos clés ni vos montants, et Tor lui cache votre adresse IP. Champ vide : nœuds publics par défaut. Les connexions en clair hors .onion sont refusées.", "The node never sees your keys or amounts, and Tor hides your IP address from it. Empty field: default public nodes. Cleartext connections outside .onion are refused."))
               .caption()
+            Divider().overlay(Color.white.opacity(0.08))
+            Toggle(isOn: $model.fastSync) {
+              Text(t("Synchronisation rapide (sans Tor)", "Fast sync (without Tor)")).font(.system(size: 14))
+            }
+            .toggleStyle(.switch).tint(Theme.good)
+            Text(t("Les blocs sont téléchargés en HTTPS direct, environ une fois et demie plus vite qu'à travers Tor. Le nœud voit alors votre adresse IP et l'ancienneté de votre portefeuille, mais jamais vos adresses ni vos montants : les blocs entiers sont scannés sur ce Mac. Envois, frais et mises à jour passent toujours par Tor. Sans effet avec un nœud .onion.", "Blocks are downloaded over direct HTTPS, about one and a half times faster than through Tor. The node then sees your IP address and how old your wallet is, but never your addresses or amounts: whole blocks are scanned on this Mac. Payments, fees and updates always go through Tor. No effect with a .onion node."))
+              .caption()
             Text(t("Un nœud public ne peut pas dépenser vos fonds, mais il peut mentir : afficher un paiement reçu qui n'existe pas, ou affaiblir l'anonymat de vos envois. Pour des montants importants, utilisez votre propre nœud.", "A public node cannot spend your funds, but it can lie: show an incoming payment that does not exist, or weaken the anonymity of what you send. For large amounts, use your own node."))
               .caption()
           }

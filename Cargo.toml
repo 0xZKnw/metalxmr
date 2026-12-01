@@ -9,3 +9,9 @@ codegen-units = 1
 # Pas de `panic = "abort"` : la frontière C rattrape les paniques (native/src/ffi.rs) pour
 # qu'une donnée hostile du réseau ne puisse pas fermer l'app.
 strip = true
+
+# Copies corrigées de monero-oxide (MIT, voir vendor/README.md) : synchro rapide même quand le
+# nœud omet le « prunable hash » des transactions (monero-project/monero#10120).
+[patch.crates-io]
+monero-interface = { path = "vendor/monero-interface" }
+monero-daemon-rpc = { path = "vendor/monero-daemon-rpc" }

@@ -9,6 +9,8 @@ struct WalletInfo {
   var unlocked = "0"
   var pendingOut = "0"
   var scannedHeight = 0
+  /// Hauteur où le scan a commencé (création ou restauration du wallet).
+  var restoreHeight = 0
 
   init() {}
   init(_ d: [String: Any]) {
@@ -18,6 +20,7 @@ struct WalletInfo {
     unlocked = d["unlocked"] as? String ?? "0"
     pendingOut = d["pending_out"] as? String ?? "0"
     scannedHeight = d["scanned_height"] as? Int ?? 0
+    restoreHeight = d["restore_height"] as? Int ?? 0
   }
 }
 
@@ -134,6 +137,18 @@ final class AppModel: ObservableObject {
   @Published var profile: String = UserDefaults.standard.string(forKey: "profile") ?? "balanced" {
     didSet { UserDefaults.standard.set(profile, forKey: "profile") }
   }
+  /// Synchro rapide : les blocs sont téléchargés en HTTPS direct, sans Tor (le reste passe
+  /// toujours par Tor). Activée par défaut, à la demande de l'utilisateur : ~87 blocs/s contre
+  /// ~57 à travers Tor (mesures du 1er décembre 2026, 4 connexions parallèles dans les deux cas).
+  @Published var fastSync: Bool = UserDefaults.standard.object(forKey: "fastSync") as? Bool ?? true {
+    didSet {
+      UserDefaults.standard.set(fastSync, forKey: "fastSync")
+      guard fastSync != oldValue, torReady else { return }
+      Task { try? await connectNode() }
+    }
+  }
+  /// Vrai si les blocs passent réellement en direct (le nœud peut l'empêcher : .onion, http).
+  @Published var directSync = false
   @Published var pauseOnBattery: Bool = UserDefaults.standard.object(forKey: "pauseOnBattery") as? Bool ?? true {
     didSet { UserDefaults.standard.set(pauseOnBattery, forKey: "pauseOnBattery") }
   }
@@ -335,9 +350,10 @@ final class AppModel: ObservableObject {
     var lastError: Error = CoreError(message: t("Aucun nœud configuré pour ce réseau", "No node configured for this network"))
     for url in candidates {
       do {
-        let res = try await Core.call("node_connect", ["url": url])
+        let res = try await Core.call("node_connect", ["url": url, "direct_sync": fastSync])
         nodeURL = url
         nodeHeight = res["height"] as? Int ?? 0
+        directSync = res["direct_sync"] as? Bool ?? false
         return
       } catch { lastError = error }
     }
@@ -424,9 +440,10 @@ final class AppModel: ObservableObject {
   /// Blocs restant à scanner.
   var syncRemaining: Int { max(0, nodeHeight - wallet.scannedHeight) }
 
-  /// Avancement depuis le déverrouillage, entre 0 et 1.
+  /// Avancement du scan depuis la hauteur de restauration, entre 0 et 1 : la même valeur d'un
+  /// lancement à l'autre, au lieu de repartir de 0 % à chaque déverrouillage.
   var syncFraction: Double {
-    let start = Double(syncStart)
+    let start = Double(min(wallet.restoreHeight, syncStart))
     let total = Double(nodeHeight) - start
     guard total > 0 else { return 1 }
     return min(1, max(0, (Double(wallet.scannedHeight) - start) / total))
@@ -439,13 +456,14 @@ final class AppModel: ObservableObject {
   }
 
   /// Taille des lots demandés au nœud, ajustée pour qu'un appel dure quelques secondes :
-  /// la progression reste fluide même à travers Tor.
-  private var syncBatch = 50
+  /// la progression reste fluide même à travers Tor. Jamais sous 50 blocs : chaque appel paie
+  /// des allers-retours fixes, de petits lots rendraient le scan plus lent encore.
+  private var syncBatch = 100
 
   private func startSyncLoop() {
     syncTask?.cancel()
     syncRate = 0
-    syncBatch = 50
+    syncBatch = 100
     syncTask = Task { [weak self] in
       while !Task.isCancelled {
         guard let self else { return }
@@ -485,8 +503,8 @@ final class AppModel: ObservableObject {
     let rate = Double(blocks) / seconds
     // Moyenne mobile exponentielle : l'ETA ne saute pas d'un lot à l'autre.
     syncRate = syncRate == 0 ? rate : syncRate * 0.7 + rate * 0.3
-    // Vise ~4 s par appel.
-    syncBatch = min(1000, max(10, Int(syncRate * 4)))
+    // Vise ~5 s par appel.
+    syncBatch = min(1000, max(50, Int(syncRate * 5)))
   }
 
   // MARK: Envoi

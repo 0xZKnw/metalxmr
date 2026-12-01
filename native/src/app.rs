@@ -19,6 +19,7 @@ use metalxmr_core::{format_xmr, parse_xmr, vault, MoneroDaemon, Net, PreparedSen
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
+  blocks::ParallelBlocks,
   fetch,
   miner::{self, Miner, Profile},
   net::{self, Endpoint, NodeTransport, Tor},
@@ -26,6 +27,19 @@ use crate::{
 };
 
 type Daemon = MoneroDaemon<NodeTransport>;
+
+/// Nœud connecté. `blocks` sert uniquement à la synchronisation : plusieurs connexions en
+/// parallèle, chacune sur son circuit Tor, ou en HTTPS direct si l'utilisateur a choisi la synchro
+/// rapide. Envois, leurres et frais passent toujours par `daemon`, via Tor.
+struct Node {
+  url: String,
+  daemon: Daemon,
+  blocks: ParallelBlocks,
+  direct_sync: bool,
+}
+
+/// Connexions simultanées pour télécharger les blocs (voir `blocks`).
+const BLOCK_CONNECTIONS: usize = 4;
 
 enum TorState {
   Off,
@@ -38,7 +52,7 @@ pub struct App {
   rt: tokio::runtime::Runtime,
   data_dir: Mutex<Option<PathBuf>>,
   tor: Mutex<TorState>,
-  node: AsyncMutex<Option<(String, Daemon)>>,
+  node: AsyncMutex<Option<Node>>,
   wallet: AsyncMutex<Option<(Wallet, PathBuf)>>,
   prepared: AsyncMutex<Option<PreparedSend>>,
   miner: Mutex<Option<Miner>>,
@@ -155,7 +169,12 @@ impl App {
   }
 
   async fn daemon(&self) -> Result<Daemon, String> {
-    self.node.lock().await.as_ref().map(|(_, d)| d.clone()).ok_or_else(|| t("aucun nœud connecté", "no node connected").to_string())
+    self.node.lock().await.as_ref().map(|n| n.daemon.clone()).ok_or_else(|| t("aucun nœud connecté", "no node connected").to_string())
+  }
+
+  /// Accès au nœud pour télécharger les blocs (direct ou via Tor, voir `Node`).
+  async fn blocks_daemon(&self) -> Result<ParallelBlocks, String> {
+    self.node.lock().await.as_ref().map(|n| n.blocks.clone()).ok_or_else(|| t("aucun nœud connecté", "no node connected").to_string())
   }
 }
 
@@ -247,19 +266,36 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       if !ep.is_local() && tor.is_none() {
         return Err(t("Tor n'est pas encore prêt", "Tor is not ready yet").into());
       }
-      let daemon = MoneroDaemon::new(NodeTransport::new(tor, ep)).await.map_err(|e| e.to_string())?;
+      let daemon = MoneroDaemon::new(NodeTransport::new(tor, ep.clone())).await.map_err(|e| e.to_string())?;
       let height = daemon.latest_block_number().await.map_err(|e| e.to_string())? + 1;
-      *app.node.lock().await = Some((url.to_owned(), daemon));
-      Ok(json!({ "url": url, "height": height }))
+      // Blocs : plusieurs connexions en parallèle. Synchro rapide : en HTTPS direct, si le nœud
+      // le permet (ni .onion, ni local, qui ne gagneraient rien) ; sinon chacune sur son propre
+      // circuit Tor. Une connexion qui échoue est simplement laissée de côté.
+      let wants_direct = req.get("direct_sync").and_then(Value::as_bool).unwrap_or(false);
+      let direct = wants_direct && ep.tls && !ep.is_onion() && !ep.is_local();
+      let connect = |_| {
+        let transport =
+          if direct { NodeTransport::direct(ep.clone()) } else { NodeTransport::new(app.tor_isolated(), ep.clone()) };
+        MoneroDaemon::new(transport)
+      };
+      let mut extra: Vec<Daemon> =
+        futures::future::join_all((0 .. BLOCK_CONNECTIONS).map(connect)).await.into_iter().filter_map(Result::ok).collect();
+      let direct_sync = direct && !extra.is_empty();
+      if extra.is_empty() {
+        extra.push(daemon.clone());
+      }
+      let blocks = ParallelBlocks::new(extra);
+      *app.node.lock().await = Some(Node { url: url.to_owned(), daemon, blocks, direct_sync });
+      Ok(json!({ "url": url, "height": height, "direct_sync": direct_sync }))
     }
 
     "node_status" => {
-      let url = app.node.lock().await.as_ref().map(|(u, _)| u.clone());
-      match url {
+      let node = app.node.lock().await.as_ref().map(|n| (n.url.clone(), n.direct_sync));
+      match node {
         None => Ok(json!({ "connected": false })),
-        Some(url) => {
+        Some((url, direct_sync)) => {
           let height = app.daemon().await?.latest_block_number().await.map_err(|e| e.to_string())? + 1;
-          Ok(json!({ "connected": true, "url": url, "height": height }))
+          Ok(json!({ "connected": true, "url": url, "height": height, "direct_sync": direct_sync }))
         }
       }
     }
@@ -423,7 +459,7 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
     "wallet_info" => Ok(wallet_info(wallet)),
 
     "sync" => {
-      let daemon = app.daemon().await?;
+      let daemon = app.blocks_daemon().await?;
       let max = req.get("max_blocks").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000);
       let before = wallet.scanned_height();
       // Interruptible : `sync` n'attend le réseau qu'avant de toucher à l'état, l'abandonner à un

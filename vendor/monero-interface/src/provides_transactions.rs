@@ -15,7 +15,8 @@ pub struct PrunedTransactionWithPrunableHash {
 impl PrunedTransactionWithPrunableHash {
   /// Create a new `PrunedTransactionWithPrunableHash`.
   ///
-  /// This expects `(version != 1) == (prunable_hash = Some(_))` and returns `None` otherwise.
+  /// This expects `version == 1` to have no prunable hash and returns `None` otherwise. MetalXMR:
+  /// a `version != 1` transaction may lack one (its hash then cannot be verified).
   pub fn new(
     transaction: Transaction<Pruned>,
     mut prunable_hash: Option<[u8; 32]>,
@@ -27,9 +28,8 @@ impl PrunedTransactionWithPrunableHash {
         }
       }
       Transaction::V2 { proofs, .. } => {
-        if prunable_hash.is_none() {
-          None?;
-        }
+        // MetalXMR : un hash absent est accepté (voir vendor/README.md). La transaction est alors
+        // rendue sans vérification de son hash, comme le fait `wallet2`.
         if proofs.is_none() {
           prunable_hash = Some([0; 32]);
         }

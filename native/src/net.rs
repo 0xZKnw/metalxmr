@@ -1,5 +1,6 @@
 //! Réseau : tout le trafic sortant passe par Tor (client Arti embarqué, aucun démon externe).
-//! Seule exception : un service sur la machine elle-même (127.0.0.1), joint en direct.
+//! Exceptions : un service sur la machine elle-même (127.0.0.1), et, si l'utilisateur l'active,
+//! le téléchargement des blocs (HTTPS direct, voir `connect_direct`).
 
 use metalxmr_core::i18n::t;
 use std::{
@@ -132,21 +133,43 @@ pub async fn connect(tor: Option<&Tor>, ep: &Endpoint) -> Result<Stream, String>
   Ok(Box::pin(stream))
 }
 
+/// Connexion directe (sans Tor) à un nœud en HTTPS, réservée au téléchargement des blocs quand
+/// l'utilisateur l'a choisi. TLS est exigé : ni le réseau local ni le FAI ne lisent les blocs
+/// demandés. Une adresse .onion, elle, n'est joignable que par Tor.
+pub async fn connect_direct(ep: &Endpoint) -> Result<Stream, String> {
+  if !ep.tls || ep.is_onion() {
+    return Err(t("connexion directe impossible : le nœud doit être en https", "direct connection impossible: the node must use https").into());
+  }
+  let raw = TcpStream::connect((ep.host.as_str(), ep.port))
+    .await
+    .map_err(|e| format!("{} {e}", t("connexion directe :", "direct connection:")))?;
+  let name = ServerName::try_from(ep.host.clone()).map_err(|_| t("nom TLS invalide", "invalid TLS name").to_string())?;
+  let stream = tls_connector().connect(name, raw).await.map_err(|e| format!("TLS : {e}"))?;
+  Ok(Box::pin(stream))
+}
+
 /// Transport HTTP vers un nœud Monero, avec connexion persistante.
 #[derive(Clone)]
 pub struct NodeTransport {
   tor: Option<Tor>,
+  /// Sans Tor : voir `connect_direct`.
+  direct: bool,
   ep: Arc<Endpoint>,
   conn: Arc<Mutex<Option<SendRequest<Full<Bytes>>>>>,
 }
 
 impl NodeTransport {
   pub fn new(tor: Option<Tor>, ep: Endpoint) -> Self {
-    NodeTransport { tor, ep: Arc::new(ep), conn: Arc::new(Mutex::new(None)) }
+    NodeTransport { tor, direct: false, ep: Arc::new(ep), conn: Arc::new(Mutex::new(None)) }
+  }
+
+  /// Transport direct en HTTPS (blocs uniquement).
+  pub fn direct(ep: Endpoint) -> Self {
+    NodeTransport { tor: None, direct: true, ep: Arc::new(ep), conn: Arc::new(Mutex::new(None)) }
   }
 
   async fn open(&self) -> Result<SendRequest<Full<Bytes>>, String> {
-    let stream = connect(self.tor.as_ref(), &self.ep).await?;
+    let stream = if self.direct { connect_direct(&self.ep).await? } else { connect(self.tor.as_ref(), &self.ep).await? };
     let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
       .await
       .map_err(|e| format!("HTTP : {e}"))?;
