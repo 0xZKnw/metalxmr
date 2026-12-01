@@ -186,8 +186,9 @@ struct Sidebar: View {
         statusLine(icon: "shield.lefthalf.filled", text: t("Tor actif", "Tor active"), tint: Theme.good)
         if let error = model.syncError {
           statusLine(icon: "exclamationmark.triangle.fill", text: t("Nœud injoignable", "Node unreachable"), tint: Theme.warn).help(error)
-        } else if model.nodeHeight - model.wallet.scannedHeight > 2 {
-          statusLine(icon: "arrow.triangle.2.circlepath", text: t("Synchronisation…", "Syncing…"), tint: Theme.secondary)
+        } else if model.syncRemaining > 2 {
+          statusLine(icon: "arrow.triangle.2.circlepath", text: syncStatus, tint: Theme.secondary)
+            .help(t("Bloc \(grouped(model.wallet.scannedHeight)) sur \(grouped(model.nodeHeight))", "Block \(grouped(model.wallet.scannedHeight)) of \(grouped(model.nodeHeight))"))
         } else {
           statusLine(icon: "checkmark.circle", text: t("Bloc \(model.nodeHeight)", "Block \(model.nodeHeight)"), tint: Theme.secondary)
         }
@@ -208,6 +209,12 @@ struct Sidebar: View {
     .frame(width: 216)
     .background(Color.black.opacity(0.28))
     .overlay(alignment: .trailing) { Rectangle().fill(Color.white.opacity(0.05)).frame(width: 1) }
+  }
+
+  private var syncStatus: String {
+    let pct = t("\(Int(model.syncFraction * 100)) %", "\(Int(model.syncFraction * 100))%")
+    guard let eta = model.syncETA else { return t("Sync \(pct)", "Sync \(pct)") }
+    return t("Sync \(pct) · \(formatDuration(eta))", "Sync \(pct) · \(formatDuration(eta))")
   }
 
   private var updateDetail: String {

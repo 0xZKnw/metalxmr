@@ -117,6 +117,8 @@ final class AppModel: ObservableObject {
   /// Hauteur scannée au déverrouillage : origine de la barre de progression.
   @Published var syncStart = 0
   @Published var syncError: String?
+  /// Vitesse de scan lissée, en blocs par seconde (0 tant qu'elle n'est pas mesurée).
+  @Published var syncRate: Double = 0
   @Published var miner = MinerStats()
   @Published var minerError: String?
   @Published var cpuInfo = ""
@@ -291,6 +293,11 @@ final class AppModel: ObservableObject {
         TxEntry(["tx": "0c9d2f5e61…", "amount": "9.44003062", "incoming": true, "height": 2_260_100, "time": now - 300_000, "confirmations": 2490]),
       ]
       addresses = [(0, wallet.address), (1, "78MQEcHpYfGTYJZHxmuHuFKd2C9MnmU7s1NbMPDeVndqMZfo1JPiPeDCLFzVZkVdgAgTGtoE2FyFoHF3xEuDEbvPMF2GZXF")]
+      if ProcessInfo.processInfo.environment["METALXMR_DEMO_SYNC"] != nil {
+        syncStart = 2_150_000
+        wallet.scannedHeight = 2_201_340
+        syncRate = 23.6
+      }
       if ProcessInfo.processInfo.environment["METALXMR_DEMO_MINING"] != nil {
         miner = MinerStats(["running": true, "status": "mining", "threads": 4, "hashrate_10s": 2431.0, "hashrate_60s": 2418.0, "accepted": 12, "height": 2_262_590])
       }
@@ -390,19 +397,45 @@ final class AppModel: ObservableObject {
     await refreshLists()
   }
 
+  /// Blocs restant à scanner.
+  var syncRemaining: Int { max(0, nodeHeight - wallet.scannedHeight) }
+
+  /// Avancement depuis le déverrouillage, entre 0 et 1.
+  var syncFraction: Double {
+    let start = Double(syncStart)
+    let total = Double(nodeHeight) - start
+    guard total > 0 else { return 1 }
+    return min(1, max(0, (Double(wallet.scannedHeight) - start) / total))
+  }
+
+  /// Temps restant estimé, en secondes (nil tant que la vitesse n'est pas connue).
+  var syncETA: TimeInterval? {
+    guard syncRate > 0, syncRemaining > 0 else { return nil }
+    return Double(syncRemaining) / syncRate
+  }
+
+  /// Taille des lots demandés au nœud, ajustée pour qu'un appel dure quelques secondes :
+  /// la progression reste fluide même à travers Tor.
+  private var syncBatch = 50
+
   private func startSyncLoop() {
     syncTask?.cancel()
+    syncRate = 0
+    syncBatch = 50
     syncTask = Task { [weak self] in
       while !Task.isCancelled {
         guard let self else { return }
         var done = false
         do {
           self.syncing = true
-          let res = try await Core.call("sync", ["max_blocks": 200])
+          let before = self.wallet.scannedHeight
+          let started = Date()
+          let res = try await Core.call("sync", ["max_blocks": self.syncBatch])
           if Task.isCancelled { return }
           done = res["done"] as? Bool ?? true
           self.nodeHeight = res["tip"] as? Int ?? self.nodeHeight
           if let w = res["wallet"] as? [String: Any] { self.wallet = WalletInfo(w) }
+          self.recordSyncSample(blocks: self.wallet.scannedHeight - before, seconds: Date().timeIntervalSince(started))
           self.syncError = nil
           if done || (res["new_outputs"] as? Int ?? 0) > 0 { await self.refreshLists() }
         } catch {
@@ -416,6 +449,15 @@ final class AppModel: ObservableObject {
         }
       }
     }
+  }
+
+  private func recordSyncSample(blocks: Int, seconds: TimeInterval) {
+    guard blocks > 0, seconds > 0.05 else { return }
+    let rate = Double(blocks) / seconds
+    // Moyenne mobile exponentielle : l'ETA ne saute pas d'un lot à l'autre.
+    syncRate = syncRate == 0 ? rate : syncRate * 0.7 + rate * 0.3
+    // Vise ~4 s par appel.
+    syncBatch = min(1000, max(10, Int(syncRate * 4)))
   }
 
   // MARK: Envoi

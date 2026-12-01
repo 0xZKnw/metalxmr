@@ -145,10 +145,22 @@ struct ConnectionCard: View {
           header(icon: "exclamationmark.triangle.fill", tint: Theme.warn, title: t("Nœud injoignable", "Node unreachable"))
           Text(error).caption()
           Button(t("Changer de nœud", "Change node")) { screen = .settings }.buttonStyle(.pillSmall)
-        } else if behind > 2 {
-          header(icon: "arrow.triangle.2.circlepath", tint: Theme.good, title: t("Synchronisation", "Syncing"))
-          ProgressView(value: progress).tint(.white)
-          Text(t("Bloc \(model.wallet.scannedHeight) sur \(model.nodeHeight). Le solde s'actualise au fil du scan.", "Block \(model.wallet.scannedHeight) of \(model.nodeHeight). Your balance updates as the scan progresses.")).caption()
+        } else if model.syncRemaining > 2 {
+          HStack(alignment: .firstTextBaseline) {
+            header(icon: "arrow.triangle.2.circlepath", tint: Theme.good, title: t("Synchronisation", "Syncing"))
+            Spacer()
+            Text(percent).font(.system(size: 15, weight: .medium, design: .monospaced)).foregroundStyle(Theme.secondary)
+          }
+          ProgressView(value: model.syncFraction).tint(.white)
+          HStack {
+            Text("\(grouped(model.wallet.scannedHeight)) / \(grouped(model.nodeHeight))")
+              .lineLimit(1).minimumScaleFactor(0.8)
+              .help(t("Bloc scanné / hauteur du nœud", "Scanned block / node height"))
+            Spacer(minLength: 8)
+            Text(etaText).lineLimit(1)
+          }
+          .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondary)
+          Text(detail).caption()
         } else {
           header(icon: "shield.lefthalf.filled", tint: Theme.good, title: t("Connexion protégée", "Protected connection"))
           Text(t("Tout le trafic passe par Tor : le nœud ne voit ni votre adresse IP, ni vos clés, ni vos montants.", "All traffic goes through Tor: the node never sees your IP address, your keys or your amounts.")).caption()
@@ -157,13 +169,23 @@ struct ConnectionCard: View {
     }
   }
 
-  private var behind: Int { model.nodeHeight - model.wallet.scannedHeight }
+  private var percent: String {
+    let n = String(format: "%.1f", locale: L10n.locale, model.syncFraction * 100)
+    return t("\(n) %", "\(n)%")
+  }
 
-  private var progress: Double {
-    let start = Double(model.syncStart)
-    let total = Double(model.nodeHeight) - start
-    guard total > 0 else { return 1 }
-    return min(1, max(0, (Double(model.wallet.scannedHeight) - start) / total))
+  private var etaText: String {
+    guard let eta = model.syncETA else { return t("estimation…", "estimating…") }
+    return t("reste \(formatDuration(eta))", "\(formatDuration(eta)) left")
+  }
+
+  private var detail: String {
+    let remaining = grouped(model.syncRemaining)
+    guard model.syncRate > 0 else {
+      return t("\(remaining) blocs à scanner. Le solde s'actualise au fil du scan.", "\(remaining) blocks to scan. Your balance updates as the scan progresses.")
+    }
+    let speed = model.syncRate >= 10 ? String(Int(model.syncRate.rounded())) : String(format: "%.1f", locale: L10n.locale, model.syncRate)
+    return t("\(remaining) blocs restants · \(speed) blocs/s. Le solde s'actualise au fil du scan.", "\(remaining) blocks left · \(speed) blocks/s. Your balance updates as the scan progresses.")
   }
 
   private func header(icon: String, tint: Color, title: String) -> some View {
@@ -197,4 +219,19 @@ struct MiningCard: View {
       }
     }
   }
+}
+
+/// Nombre avec séparateur de milliers dans la langue de l'interface.
+func grouped(_ n: Int) -> String {
+  n.formatted(.number.locale(L10n.locale))
+}
+
+/// Durée approximative et lisible : « < 1 min », « 12 min », « 3 h 05 », « 2 j 4 h ».
+func formatDuration(_ seconds: TimeInterval) -> String {
+  let minutes = Int((seconds / 60).rounded(.up))
+  if minutes <= 1 { return t("< 1 min", "< 1 min") }
+  if minutes < 60 { return "\(minutes) min" }
+  let hours = minutes / 60
+  if hours < 24 { return String(format: "%d h %02d", hours, minutes % 60) }
+  return t("\(hours / 24) j \(hours % 24) h", "\(hours / 24) d \(hours % 24) h")
 }
