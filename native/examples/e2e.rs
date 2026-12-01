@@ -54,7 +54,7 @@ fn main() {
   let scratch = std::path::Path::new(&dir).join("lock-test");
   let _ = std::fs::remove_dir_all(&scratch);
   call(json!({ "cmd": "init", "data_dir": scratch }));
-  let mnemonic = metalxmr_core::Keys::generate().mnemonic();
+  let mnemonic = metalxmr_core::Keys::generate().mnemonic().unwrap();
   let restored = call(json!({
     "cmd": "wallet_restore", "net": "stagenet", "mnemonic": mnemonic.as_str(), "password": password,
     "restore_height": tip.saturating_sub(20_000),

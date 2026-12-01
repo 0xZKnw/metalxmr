@@ -149,6 +149,14 @@ enum Biometrics {
     }
   }
 
+  /// Oublie le mot de passe de tous les wallets (Touch ID désactivé).
+  static func removeAll(dir: URL) {
+    let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
+    for file in files where file.lastPathComponent.hasPrefix("touchid-") && file.pathExtension == "bin" {
+      try? FileManager.default.removeItem(at: file)
+    }
+  }
+
   static func remove(dir: URL, net: String) {
     try? FileManager.default.removeItem(at: file(dir, net))
   }

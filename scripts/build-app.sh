@@ -20,7 +20,7 @@ if [ "${1:-}" = "--demo" ]; then
   APP=build/MetalXMR-demo.app
 fi
 
-cargo build --release -p metalxmr-native
+[ -n "${SKIP_CARGO:-}" ] || cargo build --release -p metalxmr-native
 (cd app && swift build -c release ${FLAGS[@]+"${FLAGS[@]}"} 2>&1 | grep -vE "was built for newer|^$" || true)
 BIN="$(cd app && swift build -c release ${FLAGS[@]+"${FLAGS[@]}"} --show-bin-path)/MetalXMR"
 [ -x "$BIN" ] || { echo "échec de la compilation Swift" >&2; exit 1; }

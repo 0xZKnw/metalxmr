@@ -53,9 +53,12 @@ impl Net {
 }
 
 /// Clés du wallet. L'entropie et la clé de dépense sont effacées de la mémoire à la destruction.
+///
+/// Un wallet en lecture seule n'a ni entropie ni clé de dépense : il voit les paiements reçus mais
+/// ne peut rien signer.
 pub struct Keys {
-  entropy: Zeroizing<[u8; 32]>,
-  spend: Zeroizing<Scalar>,
+  entropy: Option<Zeroizing<[u8; 32]>>,
+  spend: Option<Zeroizing<Scalar>>,
   view: Zeroizing<Scalar>,
   spend_pub: Point,
 }
@@ -78,21 +81,68 @@ impl Keys {
     let spend_d = Zeroizing::new(DScalar::from_bytes_mod_order(*entropy));
     let view = Zeroizing::new(Scalar::hash(spend_d.to_bytes()));
     let spend_pub = Point::from(EdwardsPoint::mul_base(&spend_d));
-    Keys { entropy, spend: Zeroizing::new(Scalar::from(*spend_d)), view, spend_pub }
+    Keys { entropy: Some(entropy), spend: Some(Zeroizing::new(Scalar::from(*spend_d))), view, spend_pub }
   }
 
-  pub fn mnemonic(&self) -> Zeroizing<String> {
-    Seed::from_entropy(Language::English, self.entropy.clone())
-      .expect("l'entropie d'un wallet existant est toujours valide")
-      .to_string()
+  /// Clés d'un wallet en lecture seule : clé de dépense publique et clé de vue secrète (hex).
+  pub fn from_view(spend_pub_hex: &str, view_hex: &str) -> Result<Self> {
+    let mut spend_bytes = [0u8; 32];
+    hex::decode_to_slice(spend_pub_hex.trim(), &mut spend_bytes).map_err(|_| Error::BadViewKey)?;
+    let spend_pub = monero_wallet::ed25519::CompressedPoint::from(spend_bytes).decompress().ok_or(Error::BadViewKey)?;
+    let mut view_bytes = Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(view_hex.trim(), view_bytes.as_mut()).map_err(|_| Error::BadViewKey)?;
+    // Forme canonique exigée : une clé non réduite n'est pas celle qu'exporte un wallet.
+    let view = Option::<DScalar>::from(DScalar::from_canonical_bytes(*view_bytes)).ok_or(Error::BadViewKey)?;
+    let keys = Keys { entropy: None, spend: None, view: Zeroizing::new(Scalar::from(view)), spend_pub };
+    // Refuse une clé de dépense invalide (point d'ordre faible) dès maintenant.
+    ViewPair::new(keys.spend_pub, keys.view.clone()).map_err(|_| Error::BadViewKey)?;
+    Ok(keys)
   }
 
-  pub fn entropy(&self) -> &Zeroizing<[u8; 32]> {
-    &self.entropy
+  /// Lecture seule à partir de l'adresse principale et de la clé de vue secrète, comme les
+  /// exporte le wallet officiel. La clé de vue doit correspondre à l'adresse.
+  pub fn from_address_and_view(net: Net, address: &str, view_hex: &str) -> Result<Self> {
+    let address = MoneroAddress::from_str(net.network(), address.trim()).map_err(|_| Error::BadAddress)?;
+    if address.is_subaddress() || address.payment_id().is_some() {
+      return Err(Error::BadAddress);
+    }
+    let keys = Self::from_view(&hex::encode(address.spend().compress().to_bytes()), view_hex)?;
+    let view_pub = EdwardsPoint::mul_base(&(*keys.view).into());
+    if view_pub.compress().to_bytes() != address.view().compress().to_bytes() {
+      return Err(Error::BadViewKey);
+    }
+    Ok(keys)
   }
 
-  pub fn spend(&self) -> &Zeroizing<Scalar> {
-    &self.spend
+  pub fn is_view_only(&self) -> bool {
+    self.spend.is_none()
+  }
+
+  /// Phrase de 25 mots ; `None` pour un wallet en lecture seule.
+  pub fn mnemonic(&self) -> Option<Zeroizing<String>> {
+    let entropy = self.entropy.as_ref()?;
+    Some(
+      Seed::from_entropy(Language::English, entropy.clone())
+        .expect("l'entropie d'un wallet existant est toujours valide")
+        .to_string(),
+    )
+  }
+
+  pub fn entropy(&self) -> Option<&Zeroizing<[u8; 32]>> {
+    self.entropy.as_ref()
+  }
+
+  pub fn spend(&self) -> Option<&Zeroizing<Scalar>> {
+    self.spend.as_ref()
+  }
+
+  /// Clé de vue secrète (hex) : permet de voir tous les paiements reçus, pas de dépenser.
+  pub fn view_hex(&self) -> Zeroizing<String> {
+    Zeroizing::new(hex::encode(<[u8; 32]>::from(*self.view)))
+  }
+
+  pub fn spend_pub_hex(&self) -> String {
+    hex::encode(self.spend_pub.compress().to_bytes())
   }
 
   pub fn view_pair(&self) -> ViewPair {
@@ -109,10 +159,15 @@ impl Keys {
   }
 
   /// Image de clé d'une sortie possédée : (dépense + décalage) · Hp(clé de sortie).
-  pub fn key_image(&self, output_key: Point, key_offset: Scalar) -> [u8; 32] {
-    let secret = Zeroizing::new((*self.spend).into() + key_offset.into());
+  ///
+  /// `None` sans clé de dépense (lecture seule), ou si la sortie n'appartient pas à ce wallet.
+  pub fn key_image(&self, output_key: Point, key_offset: Scalar) -> Option<[u8; 32]> {
+    let secret = Zeroizing::new((**self.spend.as_ref()?).into() + key_offset.into());
+    if EdwardsPoint::mul_base(&secret).compress().to_bytes() != output_key.compress().to_bytes() {
+      return None;
+    }
     let hp: EdwardsPoint = Point::biased_hash(output_key.compress().to_bytes()).into();
-    Point::from(*secret * hp).compress().to_bytes()
+    Some(Point::from(*secret * hp).compress().to_bytes())
   }
 }
 
@@ -123,10 +178,10 @@ mod tests {
   #[test]
   fn mnemonic_roundtrip() {
     let keys = Keys::generate();
-    let words = keys.mnemonic();
+    let words = keys.mnemonic().unwrap();
     assert_eq!(words.split(' ').count(), 25);
     let again = Keys::from_mnemonic(&format!("  {}  ", words.to_uppercase())).unwrap();
-    assert_eq!(keys.entropy().as_slice(), again.entropy().as_slice());
+    assert_eq!(keys.entropy().unwrap().as_slice(), again.entropy().unwrap().as_slice());
     assert_eq!(
       keys.address(Net::Mainnet, 0).to_string(),
       again.address(Net::Mainnet, 0).to_string()
@@ -136,11 +191,11 @@ mod tests {
   #[test]
   fn rejects_bad_checksum() {
     let keys = Keys::generate();
-    let mut words: Vec<String> = keys.mnemonic().split(' ').map(str::to_owned).collect();
+    let mut words: Vec<String> = keys.mnemonic().unwrap().split(' ').map(str::to_owned).collect();
     words[24] = if words[24] == "abbey" { "zoom".into() } else { "abbey".into() };
     // Le 25e mot est une somme de contrôle : un mot arbitraire doit presque toujours échouer.
     let other = Keys::from_mnemonic(&words.join(" "));
-    assert!(other.is_err() || words[24] == keys.mnemonic().split(' ').nth(24).unwrap());
+    assert!(other.is_err() || words[24] == keys.mnemonic().unwrap().split(' ').nth(24).unwrap());
   }
 
   #[test]
@@ -153,6 +208,21 @@ mod tests {
       // Un an d'avance n'est jamais accepté.
       assert!(real + 262_800 > max, "{net:?} : borne trop lâche ({max})");
     }
+  }
+
+  #[test]
+  fn view_only_keys_see_the_same_addresses_and_cannot_spend() {
+    let full = Keys::generate();
+    let address = full.address(Net::Stagenet, 0).to_string();
+    let watch = Keys::from_address_and_view(Net::Stagenet, &address, &full.view_hex()).unwrap();
+    assert!(watch.is_view_only() && watch.mnemonic().is_none() && watch.spend().is_none());
+    assert_eq!(watch.address(Net::Stagenet, 0).to_string(), address);
+    assert_eq!(watch.address(Net::Stagenet, 3).to_string(), full.address(Net::Stagenet, 3).to_string());
+    // Une clé de vue qui n'est pas celle de l'adresse est refusée, comme un autre réseau.
+    let other = Keys::generate();
+    assert!(Keys::from_address_and_view(Net::Stagenet, &address, &other.view_hex()).is_err());
+    assert!(Keys::from_address_and_view(Net::Mainnet, &address, &full.view_hex()).is_err());
+    assert!(Keys::from_address_and_view(Net::Stagenet, &full.address(Net::Stagenet, 1).to_string(), &full.view_hex()).is_err());
   }
 
   #[test]
@@ -180,7 +250,7 @@ mod compat {
     )
     .unwrap();
     assert_eq!(
-      hex::encode(<[u8; 32]>::from(**keys.spend())),
+      hex::encode(<[u8; 32]>::from(**keys.spend().unwrap())),
       "c0af65c0dd837e666b9d0dfed62745f4df35aed7ea619b2798a709f0fe545403"
     );
     assert_eq!(

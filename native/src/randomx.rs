@@ -133,6 +133,10 @@ pub struct Vm {
   cache: *mut RxCache,
 }
 
+// Sûr : une machine n'est utilisée que par un thread à la fois (elle n'est pas `Sync`), et rien
+// en elle n'est lié au thread qui l'a créée.
+unsafe impl Send for Vm {}
+
 impl Drop for Vm {
   fn drop(&mut self) {
     unsafe {

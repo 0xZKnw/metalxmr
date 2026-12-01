@@ -205,7 +205,7 @@ async fn handle(cmd: &str, req: &Value) -> R {
       .map_err(|e| e.to_string())?;
       let mut out = json!({ "wallet": info(&wallet), "vault": vault(&wallet)? });
       if cmd == "wallet_create" {
-        out["mnemonic"] = json!(wallet.mnemonic().as_str());
+        out["mnemonic"] = json!(wallet.mnemonic().map_err(|e| e.to_string())?.as_str());
       }
       put_wallet(wallet);
       Ok(out)
@@ -277,7 +277,7 @@ async fn handle(cmd: &str, req: &Value) -> R {
       // permet pas de contourner le contrôle.
       let password = s(req, "password")?;
       with_wallet(|w| match w.check_password(password) {
-        Ok(true) => Ok(json!({ "mnemonic": w.mnemonic().as_str() })),
+        Ok(true) => Ok(json!({ "mnemonic": w.mnemonic().map_err(|e| e.to_string())?.as_str() })),
         Ok(false) => Err(metalxmr_core::Error::BadPassword.to_string()),
         Err(e) => Err(e.to_string()),
       })
@@ -312,11 +312,11 @@ async fn handle(cmd: &str, req: &Value) -> R {
         _ => return Err(t("priorité inconnue", "unknown priority").into()),
       };
       let w = take_wallet()?;
-      let res = w.prepare_send(&d, s(req, "dest")?, amount, priority).await.map_err(|e| e.to_string());
+      let res = w.prepare_send(&d, &[(s(req, "dest")?.to_owned(), amount)], priority).await.map_err(|e| e.to_string());
       put_wallet(w);
       let p = res?;
       let out = json!({
-        "dest": p.dest, "amount": format_xmr(p.amount), "fee": format_xmr(p.fee),
+        "dest": p.dest(), "amount": format_xmr(p.amount), "fee": format_xmr(p.fee),
         "total": format_xmr(p.amount.saturating_add(p.fee)),
       });
       STATE.with(|st| st.borrow_mut().prepared = Some(p));

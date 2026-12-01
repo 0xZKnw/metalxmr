@@ -30,6 +30,9 @@ struct BalanceCard: View {
         VStack(alignment: .leading, spacing: 6) {
           Text(t("Solde total", "Total balance")).font(.system(size: 14)).foregroundStyle(Theme.secondary)
           AmountText(amount: model.wallet.balance, size: 54)
+          if let fiat = model.fiatText(model.wallet.balance) {
+            Text(fiat).font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.secondary)
+          }
           Text(detail).font(.system(size: 13)).foregroundStyle(Theme.tertiary)
         }
         HStack(spacing: 10) {
@@ -59,7 +62,16 @@ struct ActivityCard: View {
   var body: some View {
     Card(padding: 8) {
       VStack(alignment: .leading, spacing: 0) {
-        Text(t("Activité", "Activity")).font(.system(size: 15, weight: .medium)).padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
+        HStack {
+          Text(t("Activité", "Activity")).font(.system(size: 15, weight: .medium))
+          Spacer()
+          if !model.history.isEmpty {
+            Button(t("Exporter en CSV…", "Export as CSV…")) { _ = Files.save(model.historyCSV(), name: "metalxmr-history.csv") }
+              .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+              .help(t("Toutes les transactions, pour un tableur ou la comptabilité", "All transactions, for a spreadsheet or accounting"))
+          }
+        }
+        .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 6)
         if model.history.isEmpty {
           VStack(spacing: 8) {
             Image(systemName: "tray").font(.system(size: 24)).foregroundStyle(Theme.tertiary)
@@ -78,20 +90,29 @@ struct ActivityCard: View {
 }
 
 struct TxRow: View {
+  @EnvironmentObject var model: AppModel
   let tx: TxEntry
   @State private var expanded = false
   @State private var hovering = false
+  @State private var note = ""
+  @State private var proof: String?
+
+  private var title: String {
+    if tx.coinbase { return t("Minage", "Mining") }
+    if tx.incoming { return tx.label.map { t("Reçu · \($0)", "Received · \($0)") } ?? t("Reçu", "Received") }
+    return model.contactName(tx.dest).map { t("Envoyé à \($0)", "Sent to \($0)") } ?? t("Envoyé", "Sent")
+  }
 
   var body: some View {
     VStack(alignment: .leading, spacing: 12) {
       HStack(spacing: 14) {
-        Image(systemName: tx.incoming ? "arrow.down" : "arrow.up")
+        Image(systemName: tx.coinbase ? "cpu" : (tx.incoming ? "arrow.down" : "arrow.up"))
           .font(.system(size: 14, weight: .semibold))
           .frame(width: 36, height: 36)
           .background(tx.incoming ? Theme.good.opacity(0.9) : Theme.accent, in: Circle())
         VStack(alignment: .leading, spacing: 2) {
-          Text(tx.incoming ? t("Reçu", "Received") : t("Envoyé", "Sent")).font(.system(size: 15, weight: .medium))
-          Text(subtitle).font(.system(size: 12)).foregroundStyle(Theme.secondary).lineLimit(1)
+          Text(title).font(.system(size: 15, weight: .medium)).lineLimit(1)
+          Text(tx.note.map { "\(subtitle) · \($0)" } ?? subtitle).font(.system(size: 12)).foregroundStyle(Theme.secondary).lineLimit(1)
         }
         Spacer(minLength: 8)
         Text("\(tx.incoming ? "+" : "−")\(amt(tx.amount)) XMR").font(.system(size: 15, weight: .medium)).monospacedDigit()
@@ -102,11 +123,41 @@ struct TxRow: View {
       if expanded {
         VStack(alignment: .leading, spacing: 6) {
           detail("Transaction", tx.id)
-          if let dest = tx.dest { detail(t("Destinataire", "Recipient"), dest) }
+          if tx.dests.count > 1 {
+            ForEach(Array(tx.dests.enumerated()), id: \.offset) { _, d in
+              detail(t("Destinataire", "Recipient"), "\(amt(d.amount)) XMR → \(d.dest)")
+            }
+          } else if let dest = tx.dest {
+            detail(t("Destinataire", "Recipient"), dest)
+          }
           if let fee = tx.fee { detail(t("Frais", "Fee"), "\(amt(fee)) XMR") }
           if let height = tx.height { detail(t("Bloc", "Block"), "\(height) · \(tx.confirmations) confirmations") }
+          if let fiat = model.fiatText(tx.amount) { detail(t("Valeur", "Value"), t("\(fiat) au cours actuel", "\(fiat) at today's price")) }
+          HStack(spacing: 8) {
+            TextField(t("Note personnelle", "Personal note"), text: $note)
+              .textFieldStyle(.plain).font(.system(size: 12))
+              .padding(.horizontal, 10).padding(.vertical, 7)
+              .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+              .onSubmit { Task { await model.setNote(tx: tx.id, note: note) } }
+            Button(t("Enregistrer", "Save")) { Task { await model.setNote(tx: tx.id, note: note) } }
+              .buttonStyle(.plain).font(.system(size: 12)).disabled(note == (tx.note ?? ""))
+            if tx.hasProof {
+              Button(proof == nil ? t("Copier la preuve de paiement", "Copy payment proof") : t("Preuve copiée", "Proof copied")) {
+                Task {
+                  if let text = try? await model.txProof(tx.id) {
+                    copyToClipboard(text)
+                    proof = text
+                  }
+                }
+              }
+              .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.good)
+              .help(t("Clé de transaction : elle prouve au destinataire que ce paiement vient de vous", "Transaction key: it proves to the recipient that this payment came from you"))
+            }
+          }
+          .padding(.top, 4)
         }
         .padding(.leading, 50)
+        .onAppear { note = tx.note ?? "" }
       }
     }
     .padding(.vertical, 10).padding(.horizontal, 12)

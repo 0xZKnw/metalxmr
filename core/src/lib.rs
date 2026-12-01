@@ -9,7 +9,7 @@ pub mod vault;
 pub mod wallet;
 
 pub use keys::{Keys, Net};
-pub use wallet::{Balance, HistoryEntry, PreparedSend, SyncProgress, Wallet};
+pub use wallet::{Balance, Contact, HistoryEntry, NoPow, OfflineSend, PowCheck, PreparedSend, SyncProgress, Wallet, Watcher};
 
 pub use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
 pub use monero_wallet::interface::InterfaceError;
@@ -37,6 +37,12 @@ pub enum Error {
   NodeMisbehaved(String),
   #[error("{} {}", i18n::t("transaction :", "transaction:"), .0)]
   Tx(String),
+  #[error("{}", i18n::t("portefeuille en lecture seule : il ne peut ni signer ni afficher de phrase secrète", "view-only wallet: it cannot sign or show a secret phrase"))]
+  ViewOnly,
+  #[error("{}", i18n::t("clé de vue invalide pour cette adresse", "invalid view key for this address"))]
+  BadViewKey,
+  #[error("{} {}", i18n::t("fichier illisible :", "unreadable file:"), .0)]
+  BadFile(String),
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
