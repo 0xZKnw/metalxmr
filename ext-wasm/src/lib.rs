@@ -149,7 +149,44 @@ fn info(w: &Wallet) -> Value {
     "unlocked": format_xmr(b.unlocked),
     "pending_out": format_xmr(b.pending_out),
     "scanned_height": w.scanned_height(),
+    "restore_height": w.restore_height(),
+    "view_only": w.is_view_only(),
   })
+}
+
+fn dests_json(dests: &[(String, u64)]) -> Value {
+  json!(dests.iter().map(|(dest, amount)| json!({ "dest": dest, "amount": format_xmr(*amount) })).collect::<Vec<_>>())
+}
+
+fn parse_amount(text: &str) -> Result<Option<u64>, String> {
+  match text {
+    "all" => Ok(None),
+    a => parse_xmr(a).map(Some).map_err(|e| e.to_string()),
+  }
+}
+
+/// Exige le mot de passe du coffre ouvert, vérifié en mémoire contre sa clé.
+fn check_password(w: &Wallet, password: &str) -> Result<(), String> {
+  match w.check_password(password) {
+    Ok(true) => Ok(()),
+    Ok(false) => Err(metalxmr_core::Error::BadPassword.to_string()),
+    Err(e) => Err(e.to_string()),
+  }
+}
+
+/// Modules d'un QR code, ligne par ligne ('1' : module noir). L'interface le dessine elle-même :
+/// l'adresse ne quitte pas l'extension.
+fn qr_rows(text: &str) -> Result<Vec<String>, String> {
+  let code = qrcode::QrCode::with_error_correction_level(text.as_bytes(), qrcode::EcLevel::M)
+    .map_err(|_| t("texte trop long pour un QR code", "text too long for a QR code").to_string())?;
+  let width = code.width();
+  Ok(
+    code
+      .to_colors()
+      .chunks(width)
+      .map(|row| row.iter().map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' }).collect())
+      .collect(),
+  )
 }
 
 fn vault(w: &Wallet) -> Result<String, String> {
@@ -254,15 +291,16 @@ async fn handle(cmd: &str, req: &Value) -> R {
         .into_iter()
         .map(|e| json!({
           "tx": e.tx, "amount": format_xmr(e.amount), "incoming": e.incoming,
-          "fee": e.fee.map(format_xmr), "dest": e.dest, "height": e.height, "time": e.time,
-          "confirmations": e.confirmations,
+          "fee": e.fee.map(format_xmr), "dest": e.dest, "dests": dests_json(&e.dests), "height": e.height,
+          "time": e.time, "confirmations": e.confirmations, "coinbase": e.coinbase, "subaddress": e.subaddress,
+          "label": e.subaddress.and_then(|i| w.label(i)), "note": e.note, "has_proof": e.has_proof,
         }))
         .collect::<Vec<_>>()))
     }),
 
     "addresses" => with_wallet(|w| {
       Ok(json!((0 ..= w.subaddress_count())
-        .map(|i| json!({ "index": i, "address": w.address(i) }))
+        .map(|i| json!({ "index": i, "address": w.address(i), "label": w.label(i) }))
         .collect::<Vec<_>>()))
     }),
 
@@ -270,6 +308,56 @@ async fn handle(cmd: &str, req: &Value) -> R {
       let (index, address) = w.new_subaddress();
       Ok(json!({ "index": index, "address": address, "vault": vault(w)? }))
     }),
+
+    "set_label" => with_wallet(|w| {
+      let index = req.get("index").and_then(Value::as_u64).and_then(|i| u32::try_from(i).ok()).ok_or(t("index manquant", "missing index"))?;
+      w.set_label(index, s(req, "label")?).map_err(|e| e.to_string())?;
+      Ok(json!({ "vault": vault(w)? }))
+    }),
+
+    "set_note" => with_wallet(|w| {
+      w.set_note(s(req, "tx")?, s(req, "note")?).map_err(|e| e.to_string())?;
+      Ok(json!({ "vault": vault(w)? }))
+    }),
+
+    "contacts" => with_wallet(|w| Ok(json!({ "contacts": w.contacts() }))),
+
+    "contact_save" => with_wallet(|w| {
+      w.save_contact(s(req, "name")?, s(req, "address")?).map_err(|e| e.to_string())?;
+      Ok(json!({ "contacts": w.contacts(), "vault": vault(w)? }))
+    }),
+
+    "contact_delete" => with_wallet(|w| {
+      w.delete_contact(s(req, "address")?);
+      Ok(json!({ "contacts": w.contacts(), "vault": vault(w)? }))
+    }),
+
+    // Preuve de paiement d'un envoi fait par ce wallet (clé de transaction).
+    "tx_proof" => with_wallet(|w| {
+      let tx = s(req, "tx")?;
+      let (tx_key, dests) = w.tx_proof(tx).ok_or(t(
+        "aucune preuve pour cette transaction (elle n'a pas été envoyée par ce portefeuille)",
+        "no proof for this transaction (it was not sent by this wallet)"
+      ))?;
+      Ok(json!({ "tx": tx, "tx_key": tx_key, "dests": dests_json(&dests) }))
+    }),
+
+    "change_password" => {
+      let password = s(req, "password")?;
+      let new = s(req, "new_password")?;
+      with_wallet(|w| {
+        check_password(w, password)?;
+        w.change_password(new).map_err(|e| e.to_string())?;
+        Ok(json!({ "vault": vault(w)? }))
+      })
+    }
+
+    "check_password" => {
+      let password = s(req, "password")?;
+      with_wallet(|w| check_password(w, password).map(|()| json!({})))
+    }
+
+    "qr" => Ok(json!({ "rows": qr_rows(s(req, "text")?)? })),
 
     "mnemonic" => {
       // Afficher la phrase secrète exige de retaper le mot de passe.
@@ -300,9 +388,13 @@ async fn handle(cmd: &str, req: &Value) -> R {
 
     "send_prepare" => {
       let d = daemon()?;
-      let amount = match s(req, "amount")? {
-        "all" => None,
-        a => Some(parse_xmr(a).map_err(|e| e.to_string())?),
+      // Plusieurs destinataires (`dests`), ou un seul (`dest` et `amount`).
+      let dests: Vec<(String, Option<u64>)> = match req.get("dests").and_then(Value::as_array) {
+        Some(list) => list
+          .iter()
+          .map(|d| Ok((s(d, "dest")?.to_owned(), parse_amount(s(d, "amount")?)?)))
+          .collect::<Result<_, String>>()?,
+        None => vec![(s(req, "dest")?.to_owned(), parse_amount(s(req, "amount")?)?)],
       };
       let priority = match req.get("priority").and_then(Value::as_str).unwrap_or("normal") {
         "low" => FeePriority::Unimportant,
@@ -312,11 +404,11 @@ async fn handle(cmd: &str, req: &Value) -> R {
         _ => return Err(t("priorité inconnue", "unknown priority").into()),
       };
       let w = take_wallet()?;
-      let res = w.prepare_send(&d, &[(s(req, "dest")?.to_owned(), amount)], priority).await.map_err(|e| e.to_string());
+      let res = w.prepare_send(&d, &dests, priority).await.map_err(|e| e.to_string());
       put_wallet(w);
       let p = res?;
       let out = json!({
-        "dest": p.dest(), "amount": format_xmr(p.amount), "fee": format_xmr(p.fee),
+        "dest": p.dest(), "dests": dests_json(&p.dests), "amount": format_xmr(p.amount), "fee": format_xmr(p.fee),
         "total": format_xmr(p.amount.saturating_add(p.fee)),
       });
       STATE.with(|st| st.borrow_mut().prepared = Some(p));

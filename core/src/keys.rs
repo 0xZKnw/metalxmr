@@ -128,6 +128,20 @@ impl Keys {
     )
   }
 
+  /// Clés d'un wallet dérivé de celui-ci (le wallet d'agent, par exemple) : restaurer la phrase
+  /// du wallet parent suffit à le retrouver. La dérivation est à sens unique : les clés dérivées
+  /// ne disent rien de celles du parent.
+  pub fn child(&self, label: &str) -> Result<Self> {
+    let entropy = self.entropy.as_ref().ok_or(Error::ViewOnly)?;
+    let mut input = Zeroizing::new(Vec::with_capacity(64 + label.len()));
+    input.extend_from_slice(b"MetalXMR child wallet v1\0");
+    input.extend_from_slice(label.as_bytes());
+    input.push(0);
+    input.extend_from_slice(entropy.as_slice());
+    let derived = Zeroizing::new(Scalar::hash(input.as_slice()));
+    Ok(Self::from_entropy(Zeroizing::new(<[u8; 32]>::from(*derived))))
+  }
+
   pub fn entropy(&self) -> Option<&Zeroizing<[u8; 32]>> {
     self.entropy.as_ref()
   }
@@ -186,6 +200,20 @@ mod tests {
       keys.address(Net::Mainnet, 0).to_string(),
       again.address(Net::Mainnet, 0).to_string()
     );
+  }
+
+  #[test]
+  fn child_keys_are_stable_and_distinct() {
+    let parent = Keys::generate();
+    let (a, b) = (parent.child("agent").unwrap(), parent.child("agent").unwrap());
+    assert_eq!(a.address(Net::Stagenet, 0), b.address(Net::Stagenet, 0));
+    assert_ne!(a.address(Net::Stagenet, 0), parent.address(Net::Stagenet, 0));
+    assert_ne!(a.address(Net::Stagenet, 0), parent.child("autre").unwrap().address(Net::Stagenet, 0));
+    // Le wallet dérivé a sa propre phrase, restaurable seule.
+    let words = a.mnemonic().unwrap();
+    assert_eq!(Keys::from_mnemonic(&words).unwrap().address(Net::Stagenet, 0), a.address(Net::Stagenet, 0));
+    let view_only = Keys::from_view(&parent.spend_pub_hex(), &parent.view_hex()).unwrap();
+    assert!(view_only.child("agent").is_err());
   }
 
   #[test]

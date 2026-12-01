@@ -27,9 +27,27 @@ const words = created.mnemonic.split(" ");
 if (words.length !== 25) { console.error("ÉCHEC : phrase de", words.length, "mots"); process.exit(1); }
 
 const synced = ok(await run("sync", { max_blocks: 50 }), "synchronisation");
-const vault = synced.vault ?? created.vault;
-ok(await run("new_subaddress"), "sous-adresse");
+let vault = synced.vault ?? created.vault;
+vault = ok(await run("new_subaddress"), "sous-adresse").vault;
 ok(await run("history"), "historique");
+
+// Libellés, notes, carnet d'adresses, QR code : tout ce qui modifie le portefeuille rend le coffre.
+if (!ok(await run("set_label", { index: 1, label: "Loyer" }), "libellé").vault) { console.error("ÉCHEC : libellé sans coffre"); process.exit(1); }
+const addresses = ok(await run("addresses"), "adresses");
+if (addresses[1]?.label !== "Loyer") { console.error("ÉCHEC : libellé perdu"); process.exit(1); }
+const book = ok(await run("contact_save", { name: "Moi", address: addresses[1].address }), "contact");
+if (book.contacts.length !== 1) { console.error("ÉCHEC : contact absent"); process.exit(1); }
+ko(await run("contact_save", { name: "Faux", address: "pas une adresse" }), "contact avec une adresse invalide");
+if (ok(await run("contact_delete", { address: addresses[1].address }), "retrait du contact").contacts.length !== 0) { console.error("ÉCHEC : contact resté"); process.exit(1); }
+ko(await run("set_note", { tx: "zz", note: "x" }), "note sur un identifiant invalide");
+ko(await run("tx_proof", { tx: "00".repeat(32) }), "preuve d'une transaction inconnue");
+const qr = ok(await run("qr", { text: `monero:${addresses[0].address}?tx_amount=1.5` }, false), "QR code");
+if (qr.rows.length < 21 || qr.rows.some((r) => r.length !== qr.rows.length)) { console.error("ÉCHEC : QR code mal formé"); process.exit(1); }
+ko(await run("check_password", { password: "mauvais" }), "contrôle d'un mauvais mot de passe");
+ok(await run("check_password", { password }), "contrôle du mot de passe");
+ko(await run("change_password", { password: "mauvais", new_password: "un autre mot de passe" }), "changement avec un mauvais mot de passe");
+ko(await run("change_password", { password, new_password: "court" }), "nouveau mot de passe trop faible");
+ko(await run("send_prepare", { dests: [{ dest: addresses[1].address, amount: "1" }] }), "envoi sans fonds");
 ko(await run("mnemonic", { vault, password: "mauvais" }), "phrase secrète avec un mauvais mot de passe");
 ok(await run("wallet_close"), "fermeture");
 ko(await run("wallet_info"), "accès après verrouillage");

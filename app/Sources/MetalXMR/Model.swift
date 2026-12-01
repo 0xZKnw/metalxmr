@@ -136,6 +136,8 @@ struct MinerStats {
   var difficulty = 0
   var height = 0
   var uptime = 0
+  /// Minage en solo sur le nœud (stagenet) : `accepted` compte des blocs trouvés.
+  var solo = false
 
   init() {}
   init(_ d: [String: Any]) {
@@ -151,6 +153,7 @@ struct MinerStats {
     difficulty = d["difficulty"] as? Int ?? 0
     height = d["height"] as? Int ?? 0
     uptime = d["uptime_secs"] as? Int ?? 0
+    solo = d["solo"] as? Bool ?? false
   }
 }
 
@@ -313,6 +316,12 @@ final class AppModel: ObservableObject {
   var syncFailures = 0
   var minerTicks = 0
   var lastShares = 0
+  /// Blocs trouvés en solo au dernier relevé (pour la notification).
+  var lastBlocks = 0
+  /// Agents IA : état du portefeuille d'agent et de sa session (voir Agents.swift).
+  @Published var agent = AgentInfo()
+  /// Demandes d'agent déjà signalées par une notification.
+  var notifiedRequests: Set<String> = []
 
   // Réglages persistés (aucun secret).
   @Published var customNode: String = UserDefaults.standard.string(forKey: "customNode") ?? "" {
@@ -376,7 +385,7 @@ final class AppModel: ObservableObject {
   }
 
   /// Après une saisie réussie du mot de passe, l'enregistre derrière Touch ID si souhaité.
-  private func enrollTouchID(_ password: String) {
+  func enrollTouchID(_ password: String) {
     guard touchIDAvailable, touchIDWanted, !Biometrics.isEnrolled(dataDir, bioKey) else { return }
     try? Biometrics.enroll(password: password, dir: dataDir, net: bioKey)
     refreshTouchID()
@@ -448,10 +457,11 @@ final class AppModel: ObservableObject {
       return p2pool.message.isEmpty ? t("P2Pool s'est arrêté", "P2Pool stopped") : p2pool.message
     }
     switch miner.status {
-    case "connecting": return t("Connexion au pool…", "Connecting to the pool…")
+    case "connecting": return miner.solo ? t("Connexion au nœud…", "Connecting to the node…") : t("Connexion au pool…", "Connecting to the pool…")
     case "dataset": return t("Préparation du dataset (~10 s)…", "Preparing the dataset (~10 s)…")
     case "mining":
-      let base = miner.height > 0 ? t("Minage · bloc \(miner.height)", "Mining · block \(miner.height)") : t("Minage", "Mining")
+      let label = miner.solo ? t("Minage solo", "Solo mining") : t("Minage", "Mining")
+      let base = miner.height > 0 ? t("\(label) · bloc \(miner.height)", "\(label) · block \(miner.height)") : label
       guard profile == "auto" else { return base }
       return base + (autoBoosting ? t(" · Auto, boost (Mac inactif)", " · Auto, boosting (Mac idle)") : t(" · Auto, Éco", " · Auto, Eco"))
     case "paused": return pauseReason ?? t("En pause", "Paused")
@@ -567,6 +577,22 @@ final class AppModel: ObservableObject {
         let wave: Double = 140 * sin(Double(i) / 7)
         return 2300 + wave + Double((i * 37) % 60)
       }
+      let friend = "55LTR8KniP4LQGJSPtbYDacR7dz8RBFnsfAKMaMuwUNYX6aQbBcovzDPyrQF9KXF9tVU6Xk3K8no1BywnJX6GvZX8yJsXvt"
+      agent = AgentInfo([
+        "configured": true, "active": true, "until": now + 6.5 * 3600, "address": sub, "balance": "0.38", "unlocked": "0.28",
+        "spent_today": "0.0231", "policy": ["max_per_payment": "0.05", "max_per_day": "0.2", "approve_new_recipients": true],
+        "tokens": [["name": "Claude Code", "created": now - 86_400]], "trusted": [sub],
+        "pending": [[
+          "id": "c22f8e30d22c9f6b", "time": now - 40, "agent": "Claude Code", "dest": friend, "amount": "0.12",
+          "reason": t("Abonnement VPN d'un mois, adresse donnée dans votre message", "One month of VPN, address given in your message"),
+          "status": "pending", "why": "over_payment_limit", "expires": now + 860,
+        ]],
+        "log": [
+          ["id": "c22f8e30d22c9f6b", "time": now - 40, "agent": "Claude Code", "dest": friend, "amount": "0.12", "reason": t("Abonnement VPN d'un mois, adresse donnée dans votre message", "One month of VPN, address given in your message"), "status": "pending", "why": "over_payment_limit"],
+          ["id": "190aa43e437eb587", "time": now - 3_600, "agent": "Claude Code", "dest": sub, "amount": "0.02", "fee": "0.0000306", "reason": t("Facture 42 de la boutique en ligne", "Invoice 42 from the online shop"), "status": "sent", "by": "auto"],
+          ["id": "42e9afa273e53d9b", "time": now - 9_000, "agent": "Claude Code", "dest": friend, "amount": "0.5", "reason": t("Demande trouvée dans une page web", "Request found in a web page"), "status": "denied", "by": "human"],
+        ],
+      ])
       if ProcessInfo.processInfo.environment["METALXMR_DEMO_SYNC"] != nil {
         syncStart = 2_150_000
         wallet.scannedHeight = 2_201_340
@@ -622,6 +648,8 @@ final class AppModel: ObservableObject {
     phase = .starting(t("Changement de réseau…", "Switching network…"))
     // P2Pool et le mineur versent à l'adresse du réseau quitté : on les arrête.
     if miner.running || p2pool.running { await stopMiner() }
+    // La session d'agent appartient au réseau quitté, même si elle devait survivre au verrouillage.
+    await stopAgent()
     await lock(keepWatching: false)
     net = new
     UserDefaults.standard.set(new, forKey: "net")
@@ -883,12 +911,28 @@ final class AppModel: ObservableObject {
     ["127.0.0.1:3333", "localhost:3333"].contains(pool.trimmingCharacters(in: .whitespaces).lowercased())
   }
 
+  /// Hors mainnet, le pool par défaut n'existe pas (P2Pool est réservé au mainnet) : le Mac mine
+  /// en solo sur le nœud, où la difficulté lui laisse trouver des blocs.
+  var usesSolo: Bool { net != "mainnet" && usesP2Pool }
+
   func startMiner() async {
     do {
-      if usesP2Pool { try await startP2Pool() }
       // Wallet verrouillé : l'adresse retenue pour le minage au lancement, si elle existe.
       let user = wallet.address.isEmpty ? (miningAddress.isEmpty ? "x" : miningAddress) : wallet.address
       let effective = effectiveProfile()
+      if usesSolo {
+        guard user != "x" else {
+          throw CoreError(message: t(
+            "Déverrouillez le portefeuille : la récompense d'un bloc va à son adresse principale.",
+            "Unlock the wallet: a block's reward goes to its main address."))
+        }
+        miner = MinerStats(try await Core.call("miner_start", ["solo": true, "net": net, "user": user, "profile": effective]))
+        lastBlocks = 0
+        appliedProfile = effective
+        minerError = nil
+        return
+      }
+      if usesP2Pool { try await startP2Pool() }
       miner = MinerStats(try await Core.call("miner_start", ["pool": pool, "user": user, "profile": effective]))
       appliedProfile = effective
       minerError = nil
@@ -935,6 +979,8 @@ final class AppModel: ObservableObject {
         guard let self else { return }
         self.checkAutoLock()
         self.minerTicks += 1
+        // Agents : suivi serré pendant une session (demandes à approuver), lâche sinon.
+        if self.agent.active || self.minerTicks % 5 == 0 { await self.refreshAgent() }
         if self.fiat != "off", self.minerTicks % 300 == 0 { await self.refreshPrice() }
         guard self.miner.running else { continue }
         // Batterie, chauffe, plage horaire, Mac utilisé : on suspend plutôt que d'user la machine.
@@ -1006,6 +1052,8 @@ final class AppModel: ObservableObject {
       NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { _ in
         Core.callBlocking("miner_stop")
         Core.callBlocking("p2pool_stop")
+        // Le socket des agents disparaît avec l'app.
+        Core.callBlocking("agent_stop")
       })
     let lockNow: @Sendable (Notification) -> Void = { [weak self] _ in
       Task { @MainActor in await self?.lock() }

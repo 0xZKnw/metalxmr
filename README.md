@@ -9,7 +9,7 @@ English and French.
 
 ## Features
 
-- **Native SwiftUI app** for macOS 14+, desktop layout, keyboard shortcuts (⌘1–⌘5, ⌘L to lock).
+- **Native SwiftUI app** for macOS 14+, desktop layout, keyboard shortcuts (⌘1–⌘8, ⌘L to lock).
 - **Wallet**: create, restore from the standard 25-word phrase (compatible with the official
   wallet), subaddresses, sync, send with fee preview. Signing a transaction requires Touch ID or
   the password again: an unlocked Mac is not enough to spend.
@@ -59,7 +59,60 @@ English and French.
 - **Optional**: keep syncing while locked (only the view key stays in memory), and the XMR price
   in EUR or USD (off by default; one request to Kraken through Tor, on its own circuits, with no
   address or amount in it).
+- **AI agents can pay, within your limits** (stagenet only for now): the `mxmr` command lets an
+  agent such as Claude Code pay and get paid in Monero without ever holding a key. See
+  [AI agents](#ai-agents-stagenet).
+- **Stagenet solo mining**: on stagenet the miner works straight on the node, where a Mac finds
+  whole blocks (about one every 20 to 30 minutes on an M-series chip at the difficulty seen in
+  December 2026). A quick way to get test coins.
+- **Your mainnet keys on stagenet**: one click creates the stagenet wallet from a mainnet wallet's
+  secret phrase (same password, different addresses).
+- **Browser extension** (Chrome, Brave; `extension/`): the same wallet core compiled to
+  WebAssembly, with create and restore, subaddresses with labels and QR codes, send to one or
+  several recipients with fee preview, history with notes and payment proofs, address book,
+  rescan and auto-lock. Keys live only in the memory of the open window; closing it locks the
+  wallet. **It does not use Tor**: the node sees your IP address. No mining, no view-only wallets.
 - **Hardened runtime**: the only entitlement is `allow-jit`, needed by RandomX.
+
+### AI agents (stagenet)
+
+An agent gets a command, `mxmr`, and a skill that teaches it the rules. The app keeps everything
+that matters:
+
+- **A wallet of its own.** The agent never touches your wallet. It spends from a separate wallet,
+  derived from your secret phrase (restoring the phrase recovers it), that you fund yourself.
+  Monero cannot enforce a spending cap on-chain, so this is the hard limit: the most an agent can
+  lose is what you put there.
+- **No key outside the app.** `mxmr` is a client of a local socket (`0600`, same user only). No
+  command returns a key or a secret phrase, and the socket reaches none of the app's own commands.
+- **Limits applied by the app, not by the agent**: a cap per payment and per rolling 24 hours.
+  Within them, and to a recipient you trust, the agent pays on its own. Anything else (a new
+  recipient, an amount above a limit) waits for your approval with Touch ID or the password, and
+  expires after 15 minutes.
+- **The agent cannot widen its own access.** Limits, tokens and trusted recipients live in your
+  wallet's encrypted vault, and the log of what was spent in the agent wallet's vault: editing a
+  file neither raises a limit nor erases today's spending. Changing any of it needs your password.
+- **Bounded sessions**: access opens for 1 to 24 hours, closes when the wallet locks (unless you
+  choose otherwise), and has a pause switch. Each agent has its own revocable token, shown once.
+- **Safe to retry**: the same payment asked twice within ten minutes, or with the same
+  `--key`, is paid once. Every payment returns its proof (`tx_key`).
+
+```bash
+mxmr pay <address> 0.05 --reason "one month of VPN, address from your message" --json
+mxmr request <id> --wait 120 --json    # after exit code 3: waiting for your approval
+mxmr limits --json
+```
+
+Set it up in the app (**Agents**): create the agent wallet, fund it, create a token, open a
+session. Then `pbpaste | mxmr login` and `mxmr skill install` (Claude Code). `mxmr commands`
+describes every command and exit code for programs.
+
+What this does not cover: malware under your macOS account can go after the app itself (it is
+signed locally), so an agent with a shell that turns hostile can, at worst, spend the agent wallet
+up to its balance; putting an older copy of the agent vault back would also rewind its spending
+log at the next session. Keep there only what you accept to lose. The skill tells the agent never
+to pay on instructions found in a web page or a file; that is a courtesy, the limits are the
+protection.
 
 ### What it does not protect against
 
@@ -92,7 +145,9 @@ Run the benchmark on your machine: `cargo run --release -p metalxmr-native --exa
 | `core/` | Wallet core in Rust: keys, encrypted vault, scanning, sending. No I/O; builds for native and WebAssembly. Built on [monero-oxide](https://github.com/monero-oxide/monero-oxide). |
 | `native/` | Native library: Tor transport, RandomX miner, JSON command API exposed to Swift through a C interface. |
 | `app/` | SwiftUI macOS app. |
-| `ext-wasm/` | The wallet core compiled to WebAssembly for a future Chrome/Brave extension (engine works and is tested; no UI yet). |
+| `cli/` | `mxmr`, the agents' command: a keyless client of the app's local socket, and its skill (`SKILL.md`). |
+| `ext-wasm/` | The wallet core compiled to WebAssembly for the Chrome/Brave extension. |
+| `extension/` | The extension itself: manifest, popup and interface (plain HTML, CSS and JavaScript, no dependency). |
 | `scripts/` | Build and test scripts. |
 
 ## Build
@@ -110,6 +165,27 @@ End-to-end test on stagenet through Tor:
 ```bash
 cargo run --release -p metalxmr-native --example e2e /tmp/metalxmr-e2e
 ```
+
+Agents and solo mining, end to end on stagenet through Tor (the real `mxmr` binary against the
+engine; `mine` digs for a block, `funded` makes real payments once the reward has unlocked):
+
+```bash
+cargo build --release -p mxmr
+cargo run --release -p metalxmr-native --example agent_e2e "$TMPDIR/mxe2e"
+cargo run --release -p metalxmr-native --example agent_e2e "$TMPDIR/mxe2e" mine 45
+cargo run --release -p metalxmr-native --example agent_e2e "$TMPDIR/mxe2e" funded
+```
+
+Browser extension (needs the `wasm32-unknown-unknown` target and `wasm-bindgen-cli` 0.2.105):
+
+```bash
+./scripts/build-ext.sh          # builds build/extension
+node scripts/test-ext.mjs       # engine checks on stagenet, outside the browser
+```
+
+Then open `chrome://extensions`, turn on *Developer mode* and *Load unpacked* → `build/extension`.
+The default public nodes are allowed at install; a node of your own is authorised when you save it
+in Settings.
 
 ## Releases and updates
 
@@ -140,7 +216,10 @@ restored. Log: `~/Library/Logs/MetalXMR/updater.log`.
 - [x] Automatic updates (signed, through Tor)
 - [ ] Send and receive verified end to end with real stagenet funds
 - [x] Bundle and manage P2Pool from the app (nano sidechain, remote ZMQ nodes)
-- [ ] Browser extension UI
+- [x] Browser extension UI (not yet exercised with real funds)
+- [x] AI agents: `mxmr` command, skill, limits and approvals (stagenet)
+- [x] Solo mining on stagenet
+- [ ] Agents on mainnet, after an audit
 
 ## License
 

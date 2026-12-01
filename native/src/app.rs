@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
+  agent,
   blocks::ParallelBlocks,
   p2pool::{self, P2Pool},
   fetch,
@@ -97,6 +98,10 @@ pub struct App {
   pow_seeds: Arc<Mutex<Vec<(u64, [u8; 32])>>>,
   /// Client Tor réservé au cours XMR (circuits séparés de tout le reste).
   tor_price: Mutex<Option<Tor>>,
+  /// Session d'agent en cours (voir `agent`). Verrou toujours pris après celui de `wallet`.
+  agent: AsyncMutex<Option<agent::Session>>,
+  /// Tâches de la session d'agent : serveur du socket et synchronisation.
+  agent_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 /// Marge retirée à la hauteur estimée d'après l'horloge pour un wallet créé hors ligne : la
@@ -148,6 +153,8 @@ fn app() -> &'static App {
     pow_machines: Arc::new(pow::Machines::default()),
     pow_seeds: Arc::new(Mutex::new(Vec::new())),
     tor_price: Mutex::new(None),
+    agent: AsyncMutex::new(None),
+    agent_tasks: Mutex::new(Vec::new()),
     }
   })
 }
@@ -164,6 +171,7 @@ pub fn after_panic() {
     *app.offline.lock().await = None;
     *app.watcher.lock().await = None;
     *app.wallet.lock().await = None;
+    agent_close(app).await;
   });
 }
 
@@ -299,7 +307,7 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
   std::fs::rename(&tmp, path).map_err(io)
 }
 
-fn save(wallet: &Wallet, path: &Path) -> Result<(), String> {
+pub(crate) fn save(wallet: &Wallet, path: &Path) -> Result<(), String> {
   write_private(path, &wallet.seal().map_err(|e| e.to_string())?)
 }
 
@@ -316,6 +324,99 @@ fn wallet_info(w: &Wallet) -> Value {
     "restore_height": w.restore_height(),
     "view_only": w.is_view_only(),
   })
+}
+
+/// Connexion au nœud courant sur des circuits Tor à part (minage solo, agent) : le nœud ne peut
+/// pas relier cette activité à celle du wallet par le circuit.
+async fn isolated_daemon(app: &App) -> Result<(Daemon, String), String> {
+  let url = app.node.lock().await.as_ref().map(|n| n.url.clone()).ok_or_else(|| t("aucun nœud connecté", "no node connected").to_string())?;
+  let ep = Endpoint::parse(&url, 18081)?;
+  ep.check_confidential()?;
+  let tor = app.tor_isolated();
+  if !ep.is_local() && tor.is_none() {
+    return Err(t("Tor n'est pas encore prêt", "Tor is not ready yet").into());
+  }
+  let host = ep.host.clone();
+  let daemon = MoneroDaemon::new(NodeTransport::new(tor, ep)).await.map_err(|e| e.to_string())?;
+  Ok((daemon, host))
+}
+
+/// Coffre du wallet d'agent d'un wallet principal : `wallet-stagenet.vault` → `agent-stagenet.vault`.
+fn agent_vault_path(main: &Path) -> Result<PathBuf, String> {
+  let name = main.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_prefix("wallet-")).ok_or(t("coffre introuvable", "vault not found"))?;
+  Ok(main.with_file_name(format!("agent-{name}")))
+}
+
+/// Ferme la session d'agent : socket retiré, tâches arrêtées, clés du wallet d'agent effacées.
+async fn agent_close(app: &App) {
+  *app.agent.lock().await = None;
+  if let Ok(dir) = app.dir() {
+    let _ = std::fs::remove_file(dir.join(agent::SOCKET));
+  }
+  // En dernier : l'appelant peut être l'une de ces tâches (session expirée).
+  for task in locked(&app.agent_tasks).drain(..) {
+    task.abort();
+  }
+}
+
+/// Requête d'un agent arrivée par le socket. Elle n'atteint que `agent::Session::request` : aucune
+/// commande de l'app (wallet principal, phrase secrète, réglages) n'est joignable par ce chemin.
+async fn agent_socket(app: &'static App, req: Value) -> Value {
+  let mut guard = app.agent.lock().await;
+  let off = || agent::refusal_json(&agent::Refusal {
+    code: "off",
+    message: t("l'accès des agents est coupé dans MetalXMR", "agent access is turned off in MetalXMR").into(),
+  });
+  let Some(session) = guard.as_mut() else { return off() };
+  if session.expired() {
+    drop(guard);
+    agent_close(app).await;
+    return off();
+  }
+  // Sans jeton : de quoi dire à l'agent que l'app est là, rien de plus.
+  if req.get("cmd").and_then(Value::as_str) == Some("hello") {
+    return json!({ "ok": true, "data": { "app": "MetalXMR", "version": env!("CARGO_PKG_VERSION"), "paused": session.paused } });
+  }
+  match session.request(&req).await {
+    Ok(data) => json!({ "ok": true, "data": data }),
+    Err(refusal) => agent::refusal_json(&refusal),
+  }
+}
+
+/// Synchronise le wallet d'agent tant que la session dure.
+async fn agent_sync_loop(app: &'static App) {
+  loop {
+    let mut done = false;
+    {
+      let mut guard = app.agent.lock().await;
+      let Some(session) = guard.as_mut() else { return };
+      if session.expired() {
+        drop(guard);
+        agent_close(app).await;
+        return;
+      }
+      if let Ok(blocks) = app.blocks_daemon().await {
+        done = session.sync(&blocks, 200).await.unwrap_or(true);
+      }
+    }
+    tokio::time::sleep(std::time::Duration::from_secs(if done { 20 } else { 1 })).await;
+  }
+}
+
+/// État de l'agent pour l'interface, session ouverte ou non.
+async fn agent_info(app: &App, main: Option<&(Wallet, PathBuf)>) -> Value {
+  if let Some(session) = app.agent.lock().await.as_mut() {
+    return session.info();
+  }
+  let mut out = json!({ "active": false, "configured": false });
+  if let Some((wallet, _)) = main {
+    if let Some(config) = agent::Config::read(wallet) {
+      out = config.json();
+      out["active"] = json!(false);
+      out["configured"] = json!(true);
+    }
+  }
+  out
 }
 
 async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
@@ -617,6 +718,51 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       Ok(info)
     }
 
+    // Les clés d'un wallet d'un autre réseau (le mainnet, d'ordinaire) sur celui-ci : même phrase
+    // secrète, même mot de passe, des adresses propres à ce réseau.
+    "wallet_from_net" => {
+      let net = parse_net(req)?;
+      let path = app.vault_path(net, wallet_name(req)?)?;
+      if path.exists() {
+        return Err(t("ce portefeuille existe déjà", "this wallet already exists").into());
+      }
+      let from = match s(req, "from_net")? {
+        "mainnet" => Net::Mainnet,
+        "stagenet" => Net::Stagenet,
+        "testnet" => Net::Testnet,
+        _ => return Err(t("réseau inconnu", "unknown network").into()),
+      };
+      if from == net {
+        return Err(t("réseau inconnu", "unknown network").into());
+      }
+      let from_name = req.get("from_wallet").and_then(Value::as_str).unwrap_or("");
+      if !(from_name.len() <= 32 && from_name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')) {
+        return Err(t("nom de portefeuille invalide", "invalid wallet name").into());
+      }
+      let blob = std::fs::read(app.vault_path(from, from_name)?)
+        .map_err(|_| t("aucun portefeuille pour ce réseau", "no wallet for this network").to_string())?;
+      // Rien d'antérieur à scanner si ces clés n'ont jamais servi ici ; sinon, « Rescanner ».
+      let now = unix_now();
+      let height = match app.daemon().await {
+        Ok(daemon) => daemon.latest_block_number().await.map_err(|e| e.to_string())? as u64,
+        Err(_) => net.max_plausible_height(now).saturating_sub(OFFLINE_HEIGHT_MARGIN),
+      };
+      if height > net.max_plausible_height(now) {
+        return Err(t("hauteur de chaîne dans le futur, essayez un autre nœud", "chain height is in the future, try another node").into());
+      }
+      let password = Zeroizing::new(s(req, "password")?.to_owned());
+      let wallet = tokio::task::spawn_blocking(move || Wallet::open(&password, &blob)?.on_net(net, &password, height))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+      save(&wallet, &path)?;
+      let info = wallet_info(&wallet);
+      app.watch_epoch.send_modify(|epoch| *epoch += 1);
+      *app.watcher.lock().await = None;
+      *app.wallet.lock().await = Some((wallet, path));
+      Ok(info)
+    }
+
     "wallet_close" => {
       // Interrompt la synchronisation ou la préparation d'envoi en cours : sans cela, la fermeture
       // attendrait la fin d'un appel au nœud, parfois plusieurs minutes à travers Tor.
@@ -632,7 +778,60 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       // La destruction efface les clés et la clé du coffre de la mémoire.
       *wallet = None;
       app.pow_machines.clear();
+      // La session d'agent se ferme avec le wallet, sauf si l'utilisateur a choisi de la garder.
+      let keep = app.agent.lock().await.as_ref().is_some_and(|session| session.keep_when_locked);
+      if !keep || req.get("stop_agent").and_then(Value::as_bool).unwrap_or(false) {
+        agent_close(app).await;
+      }
       Ok(json!({}))
+    }
+
+    // Agents : ce qui ne demande pas le wallet principal ouvert. Couper, suspendre et refuser
+    // restent possibles à tout moment, sans mot de passe.
+    "agent_stop" => {
+      agent_close(app).await;
+      Ok(json!({}))
+    }
+
+    "agent_pause" => {
+      let paused = req.get("paused").and_then(Value::as_bool).unwrap_or(true);
+      if let Some(session) = app.agent.lock().await.as_mut() {
+        session.paused = paused;
+      }
+      Ok(json!({ "paused": paused }))
+    }
+
+    "agent_deny" => {
+      let mut guard = app.agent.lock().await;
+      let session = guard.as_mut().ok_or(t("aucune session d'agent", "no agent session"))?;
+      session.deny(s(req, "id")?)?;
+      Ok(session.info())
+    }
+
+    "agent_info" => {
+      // `try_lock` : l'état s'affiche même pendant qu'une commande tient le wallet principal.
+      let main = app.wallet.try_lock().ok();
+      Ok(agent_info(app, main.as_ref().and_then(|guard| guard.as_ref())).await)
+    }
+
+    // Minage en solo sur le nœud connecté : réseaux d'essai seulement, où un Mac seul trouve des
+    // blocs. La récompense va à `user`, une adresse de ce réseau.
+    "miner_start" if req.get("solo").and_then(Value::as_bool) == Some(true) => {
+      let net = parse_net(req)?;
+      if net == Net::Mainnet {
+        return Err(t("le minage en solo n'est proposé que sur stagenet", "solo mining is only offered on stagenet").into());
+      }
+      let address = metalxmr_core::check_address(net, s(req, "user")?).map_err(|e| e.to_string())?;
+      let profile = Profile::parse(s(req, "profile")?).ok_or(t("profil inconnu", "unknown profile"))?;
+      let (daemon, host) = isolated_daemon(app).await?;
+      let old = locked(&app.miner).take();
+      if let Some(old) = old {
+        tokio::task::spawn_blocking(move || old.stop()).await.map_err(|e| e.to_string())?;
+      }
+      let miner = Miner::start_solo(daemon, address, profile, &host);
+      let stats = miner.stats();
+      *locked(&app.miner) = Some(miner);
+      Ok(json!(stats))
     }
 
     "miner_start" => {
@@ -938,6 +1137,132 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
       Ok(json!({}))
     }
 
+    // Agents : tout ce qui élargit ce qu'un agent peut faire exige le wallet principal ouvert et
+    // son mot de passe (ou Touch ID). Voir `agent`.
+    "agent_setup" => {
+      check_password(wallet, s(req, "password")?)?;
+      if wallet.net() == Net::Mainnet {
+        return Err(t("les agents ne sont proposés que sur stagenet pour l'instant", "agents are only offered on stagenet for now").into());
+      }
+      let agent_path = agent_vault_path(path)?;
+      if agent::Config::read(wallet).is_some() && agent_path.exists() {
+        return Err(t("le portefeuille d'agent existe déjà", "the agent wallet already exists").into());
+      }
+      // Coffre déjà là sans sa configuration (wallet principal restauré depuis sa phrase) : mêmes
+      // clés dérivées, relues depuis la hauteur de restauration pour retrouver d'anciens fonds.
+      let height = if agent_path.exists() {
+        wallet.restore_height()
+      } else {
+        app.daemon().await?.latest_block_number().await.map_err(|e| e.to_string())? as u64
+      };
+      let config = agent::Config::new()?;
+      let child = tokio::task::block_in_place(|| wallet.child(agent::CHILD_LABEL, &config.key, height)).map_err(|e| e.to_string())?;
+      save(&child, &agent_path)?;
+      config.write(wallet)?;
+      save(wallet, path)?;
+      let mut out = config.json();
+      out["active"] = json!(false);
+      out["configured"] = json!(true);
+      out["address"] = json!(child.primary_address());
+      Ok(out)
+    }
+
+    "agent_start" => {
+      check_password(wallet, s(req, "password")?)?;
+      let config = agent::Config::read(wallet).ok_or(t("aucun portefeuille d'agent", "no agent wallet"))?;
+      let agent_path = agent_vault_path(path)?;
+      let blob = std::fs::read(&agent_path).map_err(|_| t("aucun portefeuille d'agent", "no agent wallet").to_string())?;
+      let opened = tokio::task::block_in_place(|| Wallet::open(&config.key, &blob)).map_err(|e| e.to_string())?;
+      if opened.net() != wallet.net() {
+        return Err(t("coffre d'agent d'un autre réseau", "agent vault from another network").into());
+      }
+      let (daemon, _) = isolated_daemon(app).await?;
+      let hours = req.get("hours").and_then(Value::as_u64).unwrap_or(8).clamp(1, agent::MAX_SESSION_HOURS);
+      let keep = req.get("keep_when_locked").and_then(Value::as_bool).unwrap_or(false);
+      agent_close(app).await;
+      let mut session = agent::Session::new(opened, agent_path, daemon, config, agent::unix_now() + hours * 3600, keep);
+      let info = session.info();
+      *app.agent.lock().await = Some(session);
+      let handler: agent::Handler = Arc::new(move |req| Box::pin(agent_socket(app, req)));
+      let server = match agent::serve(&app.dir()?.join(agent::SOCKET), handler) {
+        Ok(server) => server,
+        Err(e) => {
+          agent_close(app).await;
+          return Err(e);
+        }
+      };
+      *locked(&app.agent_tasks) = vec![server, tokio::spawn(agent_sync_loop(app))];
+      Ok(info)
+    }
+
+    "agent_policy" | "agent_token_create" | "agent_token_revoke" | "agent_trust" | "agent_untrust" => {
+      // Retirer un droit ne demande pas le mot de passe ; en donner un, si.
+      if !matches!(cmd, "agent_token_revoke" | "agent_untrust") {
+        check_password(wallet, s(req, "password")?)?;
+      }
+      let mut config = agent::Config::read(wallet).ok_or(t("aucun portefeuille d'agent", "no agent wallet"))?;
+      let mut token = None;
+      match cmd {
+        "agent_policy" => {
+          let amount = |key: &str| parse_xmr(s(req, key)?).map_err(|e| e.to_string());
+          config.policy = agent::Policy {
+            max_per_payment: amount("max_per_payment")?,
+            max_per_day: amount("max_per_day")?,
+            approve_new_recipients: req.get("approve_new_recipients").and_then(Value::as_bool).unwrap_or(true),
+          };
+        }
+        "agent_token_create" => token = Some(config.add_token(s(req, "name")?)?),
+        "agent_token_revoke" => config.revoke_token(s(req, "name")?),
+        "agent_trust" => config.trust(wallet.net(), s(req, "address")?)?,
+        _ => config.untrust(s(req, "address")?),
+      }
+      config.write(wallet)?;
+      save(wallet, path)?;
+      let mut out = config.json();
+      if let Some(session) = app.agent.lock().await.as_mut() {
+        session.config = config;
+        out = session.info();
+      } else {
+        out["active"] = json!(false);
+        out["configured"] = json!(true);
+      }
+      // Montré une seule fois : seule son empreinte est gardée.
+      out["token"] = json!(token);
+      Ok(out)
+    }
+
+    "agent_approve" => {
+      // Comme pour tout envoi : le mot de passe ou l'empreinte, à chaque approbation.
+      check_password(wallet, s(req, "password")?)?;
+      let id = s(req, "id")?;
+      let mut guard = app.agent.lock().await;
+      let session = guard.as_mut().ok_or(t("aucune session d'agent", "no agent session"))?;
+      let sent = session.approve(id).await?;
+      if req.get("trust").and_then(Value::as_bool).unwrap_or(false) {
+        if let (Some(dest), Some(mut config)) = (session.dest_of(id), agent::Config::read(wallet)) {
+          config.trust(wallet.net(), &dest)?;
+          config.write(wallet)?;
+          save(wallet, path)?;
+          session.config = config;
+        }
+      }
+      let mut info = session.info();
+      info["sent"] = sent;
+      Ok(info)
+    }
+
+    // Reprend tout le solde disponible du wallet d'agent vers l'adresse principale.
+    "agent_sweep" => {
+      check_password(wallet, s(req, "password")?)?;
+      let dest = wallet.primary_address();
+      let mut guard = app.agent.lock().await;
+      let session = guard.as_mut().ok_or(t("aucune session d'agent", "no agent session"))?;
+      let tx = session.sweep(&dest).await?;
+      let mut info = session.info();
+      info["tx"] = json!(tx);
+      Ok(info)
+    }
+
     "send_prepare" => {
       let daemon = app.daemon().await?;
       // Plusieurs destinataires (`dests`), ou un seul (`dest` et `amount`).
@@ -1137,6 +1462,25 @@ mod tests {
     // Wallet créé hors ligne : possible sans nœud, avec une hauteur de départ prudente.
     let cold = call(json!({ "cmd": "wallet_create", "net": "stagenet", "wallet": "froid", "password": password, "offline": true }));
     assert!(cold["data"]["restore_height"].as_u64().unwrap() > 2_000_000, "{cold}");
+    assert_eq!(call(json!({ "cmd": "wallet_open", "net": "stagenet", "password": password }))["ok"], true);
+
+    // Les clés d'un wallet mainnet sur stagenet : même phrase secrète, adresses propres au réseau.
+    assert_eq!(call(json!({ "cmd": "wallet_restore", "net": "mainnet", "mnemonic": mnemonic.as_str(), "password": password, "restore_height": 100 }))["ok"], true);
+    let from_mainnet = |password: &str, name: &str| {
+      call(json!({ "cmd": "wallet_from_net", "net": "stagenet", "wallet": name, "from_net": "mainnet", "password": password }))
+    };
+    assert_eq!(from_mainnet("mauvais mot de passe", "mainnet")["code"], "bad_password");
+    assert_eq!(from_mainnet(password, "")["ok"], false, "un wallet existant n'est jamais remplacé");
+    let cloned = from_mainnet(password, "mainnet");
+    let expected = metalxmr_core::Keys::from_mnemonic(&mnemonic).unwrap().address(metalxmr_core::Net::Stagenet, 0).to_string();
+    assert_eq!((&cloned["data"]["net"], &cloned["data"]["address"]), (&json!("stagenet"), &json!(expected)));
+    assert_eq!(call(json!({ "cmd": "wallet_from_net", "net": "stagenet", "wallet": "x", "from_net": "stagenet", "password": password }))["ok"], false);
+    // Agents : rien sans le mot de passe, rien sur mainnet, et le socket n'existe pas sans session.
+    assert_eq!(call(json!({ "cmd": "agent_setup", "password": "mauvais mot de passe" }))["code"], "bad_password");
+    assert_eq!(call(json!({ "cmd": "agent_start", "password": password }))["ok"], false);
+    assert_eq!(call(json!({ "cmd": "agent_info" }))["data"]["active"], false);
+    assert!(!dir.join(crate::agent::SOCKET).exists());
+    assert_eq!(call(json!({ "cmd": "miner_start", "solo": true, "net": "mainnet", "user": expected, "profile": "eco" }))["ok"], false);
     assert_eq!(call(json!({ "cmd": "wallet_open", "net": "stagenet", "password": password }))["ok"], true);
 
     // La phrase secrète aussi.

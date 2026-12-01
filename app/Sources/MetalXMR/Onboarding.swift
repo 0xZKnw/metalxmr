@@ -2,7 +2,10 @@ import SwiftUI
 
 struct OnboardingView: View {
   @EnvironmentObject var model: AppModel
-  enum Step { case choose, create, backup(String), restore, viewOnly }
+  enum Step { case choose, create, backup(String), restore, viewOnly, mainnetKeys }
+  /// Wallets mainnet de ce Mac, dont les clés peuvent servir ici (réseaux d'essai seulement).
+  @State private var mainnetWallets: [String] = []
+  @State private var mainnetSource = ""
   @State private var step: Step = .choose
   @State private var password = ""
   @State private var confirm = ""
@@ -48,6 +51,7 @@ struct OnboardingView: View {
         case .create: createForm
         case .backup(let words): backup(words)
         case .restore: restoreForm
+        case .mainnetKeys: mainnetKeysForm
         case .viewOnly:
           Card {
             VStack(alignment: .leading, spacing: 14) {
@@ -66,11 +70,49 @@ struct OnboardingView: View {
       .frame(maxWidth: .infinity)
     }
     .scrollIndicators(.never)
+    .task(id: model.net) {
+      mainnetWallets = model.net == "mainnet" ? [] : await model.mainnetWallets()
+      mainnetSource = mainnetWallets.first ?? ""
+    }
+  }
+
+  private var mainnetKeysForm: some View {
+    Card {
+      VStack(alignment: .leading, spacing: 14) {
+        Text(t("Mes clés du mainnet", "My mainnet keys")).font(.system(size: 20, weight: .medium))
+        Text(t("La même phrase secrète, sur ce réseau d'essai : les adresses y sont différentes et les fonds du mainnet n'y apparaissent pas. Le coffre créé ici prend le même mot de passe.", "The same secret phrase, on this test network: addresses differ here and mainnet funds do not show. The vault created here takes the same password."))
+          .caption()
+        if mainnetWallets.count > 1 {
+          Segments(selection: $mainnetSource, options: mainnetWallets.map { ($0, model.walletTitle($0)) })
+        }
+        SecureField(t("Mot de passe du portefeuille mainnet", "Password of the mainnet wallet"), text: $password).field()
+          .onSubmit { Task { await useMainnetKeys() } }
+        ErrorText(text: error)
+        Button(busy ? t("Création…", "Creating…") : t("Utiliser ces clés", "Use these keys")) { Task { await useMainnetKeys() } }
+          .buttonStyle(.pill).disabled(password.isEmpty || busy)
+        Button(t("Retour", "Back")) { step = .choose; error = nil; password = "" }.buttonStyle(.pillSecondary)
+      }
+    }
+  }
+
+  private func useMainnetKeys() async {
+    guard !busy, !password.isEmpty else { return }
+    busy = true
+    defer { busy = false }
+    do {
+      try await model.useMainnetKeys(source: mainnetSource, password: password)
+      password = ""; error = nil
+    } catch { self.error = error.localizedDescription }
   }
 
   private var choose: some View {
     VStack(spacing: 12) {
-      Button(t("Créer un portefeuille", "Create a wallet")) { step = .create }.buttonStyle(.pill)
+      if !mainnetWallets.isEmpty {
+        Button(t("Utiliser mes clés du mainnet", "Use my mainnet keys")) { step = .mainnetKeys; password = ""; error = nil }.buttonStyle(.pill)
+        Button(t("Créer un portefeuille", "Create a wallet")) { step = .create }.buttonStyle(.pillSecondary)
+      } else {
+        Button(t("Créer un portefeuille", "Create a wallet")) { step = .create }.buttonStyle(.pill)
+      }
       Button(t("Restaurer depuis 25 mots", "Restore from 25 words")) { step = .restore }.buttonStyle(.pillSecondary)
       Button(t("Suivre en lecture seule", "Follow view-only")) { step = .viewOnly }.buttonStyle(.pillSecondary)
       Text(model.net == "mainnet"

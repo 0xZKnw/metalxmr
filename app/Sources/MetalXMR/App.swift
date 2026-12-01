@@ -80,7 +80,7 @@ enum Brand {
 }
 
 enum Screen: String, CaseIterable, Identifiable {
-  case home, receive, send, contacts, mining, offline, settings
+  case home, receive, send, contacts, mining, offline, agents, settings
   var id: String { rawValue }
   var title: String {
     switch self {
@@ -90,6 +90,7 @@ enum Screen: String, CaseIterable, Identifiable {
     case .contacts: t("Carnet", "Contacts")
     case .offline: t("Hors ligne", "Offline")
     case .mining: t("Minage", "Mining")
+    case .agents: t("Agents", "Agents")
     case .settings: t("Réglages", "Settings")
     }
   }
@@ -101,6 +102,7 @@ enum Screen: String, CaseIterable, Identifiable {
     case .contacts: "person.2"
     case .offline: "lock.shield"
     case .mining: "cpu"
+    case .agents: "terminal"
     case .settings: "gearshape"
     }
   }
@@ -113,6 +115,7 @@ enum Screen: String, CaseIterable, Identifiable {
     case .mining: "5"
     case .offline: "6"
     case .settings: "7"
+    case .agents: "8"
     }
   }
 }
@@ -140,6 +143,7 @@ struct MainView: View {
           case .contacts: ContactsView()
           case .offline: OfflineView()
           case .mining: MiningView()
+          case .agents: AgentsView()
           case .settings: SettingsView()
           }
         }

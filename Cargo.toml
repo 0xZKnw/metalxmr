@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "native", "ext-wasm"]
+members = ["core", "native", "ext-wasm", "cli"]
 
 [profile.release]
 opt-level = 3

@@ -44,6 +44,9 @@ const COINBASE_LOCK: u64 = 60;
 const MAX_TEXT: usize = 200;
 /// Nombre maximal de contacts, de libellés et de notes.
 const MAX_ENTRIES: usize = 2_000;
+/// Données de l'hôte (`Wallet::set_extra`) : nombre de clés et taille de chacune.
+const MAX_EXTRAS: usize = 16;
+const MAX_EXTRA: usize = 512 << 10;
 /// Synchro verrouillée : dépenses gardées en mémoire au plus (64 octets chacune).
 const WATCHER_MAX_SPENDS: usize = 400_000;
 
@@ -136,6 +139,10 @@ struct State {
   /// à travers un rescan, elles permettent de reconnaître les dépenses.
   #[serde(default)]
   images: BTreeMap<String, String>,
+  /// Données de l'hôte gardées dans le coffre chiffré (clé → texte) : ce qu'un programme du même
+  /// compte ne doit pouvoir ni lire ni modifier en éditant un fichier (voir `Wallet::extra`).
+  #[serde(default)]
+  extras: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -338,6 +345,11 @@ fn bad_file() -> Error {
 }
 
 /// Texte libre de l'utilisateur (libellé, note, nom) : une ligne, longueur bornée.
+/// Adresse valide pour ce réseau, sous sa forme canonique.
+pub fn check_address(net: Net, address: &str) -> Result<String> {
+  MoneroAddress::from_str(net.network(), address.trim()).map(|a| a.to_string()).map_err(|_| Error::BadAddress)
+}
+
 fn clean_text(text: &str) -> String {
   text.chars().filter(|c| !c.is_control()).take(MAX_TEXT).collect::<String>().trim().to_owned()
 }
@@ -471,6 +483,7 @@ impl Wallet {
       notes: BTreeMap::new(),
       contacts: vec![],
       images: BTreeMap::new(),
+      extras: BTreeMap::new(),
     };
     Self::build(state, Sealer::new(password)?)
   }
@@ -492,6 +505,18 @@ impl Wallet {
 
   pub fn restore(net: Net, mnemonic: &str, password: &str, restore_height: u64) -> Result<Self> {
     Self::fresh(Keys::from_mnemonic(mnemonic)?, net, password, restore_height)
+  }
+
+  /// Wallet dérivé de celui-ci (voir `Keys::child`), sur le même réseau.
+  pub fn child(&self, label: &str, password: &str, restore_height: u64) -> Result<Self> {
+    Self::fresh(self.keys.child(label)?, self.state.net, password, restore_height)
+  }
+
+  /// Les mêmes clés sur un autre réseau : la même phrase secrète y donne un wallet distinct,
+  /// avec ses propres adresses.
+  pub fn on_net(&self, net: Net, password: &str, restore_height: u64) -> Result<Self> {
+    let entropy = self.keys.entropy().ok_or(Error::ViewOnly)?;
+    Self::fresh(Keys::from_entropy(entropy.clone()), net, password, restore_height)
   }
 
   /// Wallet en lecture seule, à partir de l'adresse principale et de la clé de vue secrète.
@@ -630,6 +655,30 @@ impl Wallet {
       return Err(Error::Tx(t("trop de notes", "too many notes").into()));
     } else {
       self.state.notes.insert(tx, note);
+    }
+    Ok(())
+  }
+
+  // Données de l'hôte : le cœur les garde sans les interpréter.
+
+  pub fn extra(&self, key: &str) -> Option<&str> {
+    self.state.extras.get(key).map(String::as_str)
+  }
+
+  /// Enregistre (ou retire, avec `None`) une donnée de l'hôte. Bornée : quelques clés, chacune
+  /// d'au plus `MAX_EXTRA` octets.
+  pub fn set_extra(&mut self, key: &str, value: Option<String>) -> Result<()> {
+    match value {
+      None => {
+        self.state.extras.remove(key);
+      }
+      Some(value) => {
+        let full = self.state.extras.len() >= MAX_EXTRAS && !self.state.extras.contains_key(key);
+        if full || key.len() > 64 || value.len() > MAX_EXTRA {
+          return Err(Error::BadFile(t("donnée trop grande pour le coffre", "data too large for the vault").into()));
+        }
+        self.state.extras.insert(key.to_owned(), value);
+      }
     }
     Ok(())
   }
@@ -1496,6 +1545,21 @@ mod tests {
 
   /// Un coffre écrit avant ces ajouts (sans libellés, ni carnet, ni destinataires multiples)
   /// s'ouvre toujours.
+  #[test]
+  fn host_data_lives_in_the_vault_and_is_bounded() {
+    let mut w = Wallet::restore(Net::Stagenet, &crate::Keys::generate().mnemonic().unwrap(), "mot de passe d'essai", 10).unwrap();
+    assert_eq!(w.extra("agent"), None);
+    w.set_extra("agent", Some("{\"k\":1}".into())).unwrap();
+    assert!(w.set_extra("gros", Some("x".repeat(MAX_EXTRA + 1))).is_err());
+    let reopened = Wallet::open("mot de passe d'essai", &w.seal().unwrap()).unwrap();
+    assert_eq!(reopened.extra("agent"), Some("{\"k\":1}"));
+    w.set_extra("agent", None).unwrap();
+    assert_eq!(w.extra("agent"), None);
+    let address = w.primary_address();
+    assert_eq!(check_address(Net::Stagenet, &format!(" {address} ")).unwrap(), address);
+    assert!(check_address(Net::Mainnet, &address).is_err());
+  }
+
   #[test]
   fn older_vaults_still_open() {
     let w = Wallet::create(Net::Stagenet, PASSWORD, 1_000, 1_796_146_548).unwrap();

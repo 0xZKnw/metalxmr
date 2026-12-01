@@ -409,8 +409,8 @@ struct MiningView: View {
           if model.miner.running {
             stat(t("Moyenne 60 s", "60 s average"), "\(Int(model.miner.hashrate60)) H/s")
             stat("Threads", "\(model.miner.threads)")
-            stat(t("Parts", "Shares"), "\(model.miner.accepted)")
-            stat(t("Refusées", "Rejected"), "\(model.miner.rejected)")
+            stat(model.miner.solo ? t("Blocs trouvés", "Blocks found") : t("Parts", "Shares"), "\(model.miner.accepted)")
+            stat(model.miner.solo ? t("Refusés", "Rejected") : t("Refusées", "Rejected"), "\(model.miner.rejected)")
           }
           Button(model.miner.running ? t("Arrêter", "Stop") : t("Démarrer le minage", "Start mining")) {
             Task { model.miner.running ? await model.stopMiner() : await model.startMiner() }
@@ -452,6 +452,10 @@ struct MiningView: View {
               VStack(alignment: .leading, spacing: 12) {
                 CardTitle("Pool", info: poolInfo)
                 TextField(t("hôte:port", "host:port"), text: $model.pool).field().disabled(model.miner.running)
+                if model.usesSolo {
+                  Text(t("Sur \(model.net), ce réglage par défaut mine en solo sur le nœud : un bloc trouvé rapporte sa récompense entière, dépensable après 60 blocs.", "On \(model.net), this default mines solo on the node: a block found pays its whole reward, spendable after 60 blocks."))
+                    .caption()
+                }
               }
             }
             BenchCard()

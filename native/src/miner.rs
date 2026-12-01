@@ -18,6 +18,11 @@ use tokio::{
   sync::mpsc,
 };
 
+use metalxmr_core::MoneroDaemon;
+
+/// Nœud du minage en solo.
+type Node = MoneroDaemon<net::NodeTransport>;
+
 use crate::{
   net::{self, Endpoint, Tor},
   randomx::{Dataset, Vm},
@@ -283,6 +288,8 @@ pub struct Stats {
   pub difficulty: u64,
   pub height: u64,
   pub pool: String,
+  /// Minage en solo sur le nœud (stagenet) : `accepted` compte alors des blocs trouvés.
+  pub solo: bool,
   /// Détail de la dernière erreur (état « retrying »), déjà traduit.
   pub message: String,
   pub uptime_secs: u64,
@@ -350,6 +357,7 @@ pub struct Miner {
   net_task: Option<tokio::task::JoinHandle<()>>,
   started: Instant,
   pool: String,
+  solo: bool,
 }
 
 /// Plan d'un profil sur `total` threads : les rôles de `plan`, puis des threads en veille.
@@ -392,10 +400,26 @@ impl Miner {
   /// Lance le minage. Doit être appelé dans un runtime tokio.
   pub fn start(tor: Option<Tor>, config: Config) -> Result<Miner, String> {
     config.pool.check_confidential()?;
+    let pool = format!("{}:{}", config.pool.host, config.pool.port);
+    Ok(Self::launch(config.profile, pool, false, |shared, info, rx| stratum_loop(tor, config, shared, info, rx)))
+  }
+
+  /// Minage en solo : le travail vient du nœud (`get_block_template`) et un bloc trouvé lui est
+  /// soumis directement. Réservé aux réseaux d'essai, où la difficulté laisse une chance à un Mac
+  /// seul. `node` : nom du nœud, pour l'affichage.
+  pub fn start_solo(daemon: Node, address: String, profile: Profile, node: &str) -> Miner {
+    Self::launch(profile, format!("solo · {node}"), true, |shared, info, rx| solo_loop(daemon, address, shared, info, rx))
+  }
+
+  fn launch<F, Fut>(profile: Profile, pool: String, solo: bool, net: F) -> Miner
+  where
+    F: FnOnce(Arc<Shared>, Arc<Mutex<Info>>, mpsc::Receiver<Share>) -> Fut,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+  {
     let (p, e) = cores();
     let total = (p + e).max(1);
     let shared = new_shared();
-    locked(&shared.slot).layout = layout(&plan(config.profile), total);
+    locked(&shared.slot).layout = layout(&plan(profile), total);
     let info = Arc::new(Mutex::new(Info {
       status: "connecting".into(),
       message: String::new(),
@@ -407,16 +431,8 @@ impl Miner {
     }));
     let (tx, rx) = mpsc::channel(SHARE_QUEUE);
     let workers = spawn_workers(&shared, total, &tx);
-    let pool = format!("{}:{}", config.pool.host, config.pool.port);
-    let net_task = tokio::spawn(stratum_loop(tor, config, shared.clone(), info.clone(), rx));
-    Ok(Miner {
-      shared,
-      info,
-      workers,
-      net_task: Some(net_task),
-      started: Instant::now(),
-      pool,
-    })
+    let net_task = tokio::spawn(net(shared.clone(), info.clone(), rx));
+    Miner { shared, info, workers, net_task: Some(net_task), started: Instant::now(), pool, solo }
   }
 
   /// Change de profil à chaud : mêmes threads, même dataset, même connexion au pool.
@@ -454,6 +470,7 @@ impl Miner {
       difficulty: info.difficulty,
       height: info.height,
       pool: self.pool.clone(),
+      solo: self.solo,
       uptime_secs: self.started.elapsed().as_secs(),
     }
   }
@@ -675,7 +692,21 @@ async fn apply_job(
     return Err(t("travail illisible (identifiant)", "unreadable job (identifier)").into());
   }
   let height = job["height"].as_u64().unwrap_or(0);
+  set_job(id, blob, target, seed, height, shared, info, dataset).await
+}
 
+/// Publie un travail aux threads, après avoir (re)construit le dataset si la graine a changé.
+#[allow(clippy::too_many_arguments)]
+async fn set_job(
+  id: String,
+  blob: Vec<u8>,
+  target: u64,
+  seed: Vec<u8>,
+  height: u64,
+  shared: &Arc<Shared>,
+  info: &Arc<Mutex<Info>>,
+  dataset: &mut Option<Arc<Dataset>>,
+) -> Result<(), String> {
   let current = match dataset.as_ref().filter(|d| d.seed == seed) {
     Some(d) => d.clone(),
     None => {
@@ -702,6 +733,126 @@ async fn apply_job(
   }
   shared.publish(Some(Arc::new(Job { id, blob, target, dataset: current })));
   Ok(())
+}
+
+// --- Minage en solo ---------------------------------------------------------------------------
+
+/// Intervalle entre deux regards sur la chaîne.
+const SOLO_POLL: Duration = Duration::from_secs(5);
+/// Un modèle de bloc est refait au moins à cette fréquence, pour inclure les nouvelles transactions.
+const SOLO_REFRESH: Duration = Duration::from_secs(60);
+/// Modèles gardés : un bloc trouvé sur le modèle précédent reste soumis.
+const SOLO_TEMPLATES: usize = 4;
+/// Taille maximale d'un modèle de bloc (il liste les transactions à inclure).
+const SOLO_MAX_TEMPLATE: usize = 4 << 20;
+
+async fn solo_loop(
+  daemon: Node,
+  address: String,
+  shared: Arc<Shared>,
+  info: Arc<Mutex<Info>>,
+  mut shares: mpsc::Receiver<Share>,
+) {
+  let mut backoff = 2u64;
+  let mut dataset: Option<Arc<Dataset>> = None;
+  loop {
+    set_status(&info, "connecting");
+    let Err(err) = solo_session(&daemon, &address, &shared, &info, &mut shares, &mut dataset).await;
+    shared.publish(None);
+    {
+      let mut info = locked(&info);
+      info.status = "retrying".into();
+      info.message = format!("{} — {} {backoff} s", pool_text(&err), t("nouvelle tentative dans", "retrying in"));
+    }
+    tokio::time::sleep(Duration::from_secs(backoff)).await;
+    backoff = (backoff * 2).min(60);
+    while shares.try_recv().is_ok() {}
+  }
+}
+
+async fn node_call(daemon: &Node, method: &str, params: Option<Value>, limit: usize) -> Result<Value, String> {
+  let call = daemon.json_rpc_call(method, params.map(|p| p.to_string()), limit);
+  let text = tokio::time::timeout(Duration::from_secs(90), call)
+    .await
+    .map_err(|_| t("délai de réponse du nœud dépassé", "the node took too long to answer").to_string())?
+    .map_err(|e| e.to_string())?;
+  serde_json::from_str(&text).map_err(|_| t("réponse du nœud illisible", "unreadable node reply").to_string())
+}
+
+/// Tourne jusqu'à la première erreur (le nœud ne répond plus, modèle illisible).
+async fn solo_session(
+  daemon: &Node,
+  address: &str,
+  shared: &Arc<Shared>,
+  info: &Arc<Mutex<Info>>,
+  shares: &mut mpsc::Receiver<Share>,
+  dataset: &mut Option<Arc<Dataset>>,
+) -> Result<std::convert::Infallible, String> {
+  // (identifiant du travail, bloc complet où poser le nonce).
+  let mut templates: VecDeque<(String, Vec<u8>)> = VecDeque::new();
+  let mut serial = 0u64;
+  let mut tip = String::new();
+  let mut refreshed = Instant::now();
+  let mut poll = tokio::time::interval(SOLO_POLL);
+  let mut stale = true;
+
+  loop {
+    tokio::select! {
+      _ = poll.tick() => {
+        // Le dernier en-tête est une petite réponse : le modèle complet n'est redemandé que si la
+        // chaîne a avancé, ou de temps en temps pour les nouvelles transactions.
+        let header = node_call(daemon, "get_last_block_header", None, 1 << 16).await?;
+        let hash = header["block_header"]["hash"].as_str().unwrap_or_default();
+        if hash.is_empty() {
+          return Err(t("réponse du nœud illisible", "unreadable node reply").into());
+        }
+        if hash != tip || stale || refreshed.elapsed() >= SOLO_REFRESH {
+          let template = node_call(
+            daemon,
+            "get_block_template",
+            Some(json!({ "wallet_address": address, "reserve_size": 8 })),
+            SOLO_MAX_TEMPLATE,
+          ).await?;
+          let block = hex::decode(template["blocktemplate_blob"].as_str().unwrap_or_default()).map_err(|_| t("travail illisible", "unreadable job"))?;
+          let blob = hex::decode(template["blockhashing_blob"].as_str().unwrap_or_default()).map_err(|_| t("travail illisible", "unreadable job"))?;
+          let seed = hex::decode(template["seed_hash"].as_str().unwrap_or_default()).map_err(|_| t("travail illisible", "unreadable job"))?;
+          let difficulty = template["difficulty"].as_u64().unwrap_or(0);
+          // Une difficulté au-delà de 64 bits n'existe sur aucun réseau d'essai.
+          let wide = template["difficulty_top64"].as_u64().unwrap_or(0) != 0;
+          if block.len() < NONCE_OFFSET + 4 || blob.len() < NONCE_OFFSET + 4 || blob.len() > 512 || seed.len() != 32 || difficulty == 0 || wide {
+            return Err(t("travail illisible", "unreadable job").into());
+          }
+          serial += 1;
+          let id = serial.to_string();
+          templates.push_back((id.clone(), block));
+          while templates.len() > SOLO_TEMPLATES {
+            templates.pop_front();
+          }
+          // Les 64 bits de poids fort sous 2^64 / difficulté : condition suffisante pour que le
+          // hash entier passe la difficulté (le nœud revérifie de toute façon).
+          let target = u64::MAX / difficulty;
+          set_job(id, blob, target, seed, template["height"].as_u64().unwrap_or(0), shared, info, dataset).await?;
+          tip = hash.to_owned();
+          refreshed = Instant::now();
+          stale = false;
+        }
+      }
+      share = shares.recv() => {
+        let Some(share) = share else { return Err(t("mineur arrêté", "miner stopped").into()) };
+        let Some((_, block)) = templates.iter().find(|(id, _)| *id == share.job_id) else { continue };
+        let mut block = block.clone();
+        block[NONCE_OFFSET .. NONCE_OFFSET + 4].copy_from_slice(&share.nonce.to_le_bytes());
+        let reply = node_call(daemon, "submit_block", Some(json!([hex::encode(&block)])), 1 << 16).await;
+        let mut info = locked(info);
+        match reply {
+          Ok(r) if r["status"].as_str() == Some("OK") => info.accepted += 1,
+          _ => info.rejected += 1,
+        }
+        // Trouvé ou non, ce modèle est consommé : le prochain regard en demande un neuf.
+        stale = true;
+      }
+    }
+  }
 }
 
 /// Mesure le hashrate réel d'un profil pendant `secs` secondes (dataset fourni).

@@ -1,3 +1,7 @@
+// Les futures du wallet (signature, synchronisation) sont profondément imbriquées.
+#![recursion_limit = "512"]
+
+pub mod agent;
 pub mod app;
 pub mod blocks;
 pub mod ffi;

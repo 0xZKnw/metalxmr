@@ -467,6 +467,11 @@ struct WalletsCard: View {
           Button(t("Créer", "Create")) { Task { await model.switchWallet(slug) } }.buttonStyle(.pillSmall)
             .disabled(slug.isEmpty || model.walletNames.contains(slug))
         }
+        // Réseau d'essai : un wallet de plus, fait des clés du mainnet (l'écran de création le propose).
+        if model.net != "mainnet", !model.walletNames.contains("mainnet") {
+          Button(t("Nouveau portefeuille avec mes clés du mainnet", "New wallet with my mainnet keys")) { Task { await model.switchWallet("mainnet") } }
+            .buttonStyle(.pillSmall)
+        }
       }
     }
   }

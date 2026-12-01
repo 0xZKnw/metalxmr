@@ -9,7 +9,7 @@ pub mod vault;
 pub mod wallet;
 
 pub use keys::{Keys, Net};
-pub use wallet::{Balance, Contact, HistoryEntry, NoPow, OfflineSend, PowCheck, PreparedSend, SyncProgress, Wallet, Watcher};
+pub use wallet::{check_address, Balance, Contact, HistoryEntry, NoPow, OfflineSend, PowCheck, PreparedSend, SyncProgress, Wallet, Watcher};
 
 pub use monero_daemon_rpc::{HttpTransport, MoneroDaemon};
 pub use monero_wallet::interface::InterfaceError;

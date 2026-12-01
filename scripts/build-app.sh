@@ -20,7 +20,7 @@ if [ "${1:-}" = "--demo" ]; then
   APP=build/MetalXMR-demo.app
 fi
 
-[ -n "${SKIP_CARGO:-}" ] || cargo build --release -p metalxmr-native
+[ -n "${SKIP_CARGO:-}" ] || cargo build --release -p metalxmr-native -p mxmr
 (cd app && swift build -c release ${FLAGS[@]+"${FLAGS[@]}"} 2>&1 | grep -vE "was built for newer|^$" || true)
 BIN="$(cd app && swift build -c release ${FLAGS[@]+"${FLAGS[@]}"} --show-bin-path)/MetalXMR"
 [ -x "$BIN" ] || { echo "échec de la compilation Swift" >&2; exit 1; }
@@ -41,6 +41,8 @@ P2Pool $(basename "$P2POOL_DIR" | sed 's/^p2pool-//'), by SChernykh, GPL-3.0 (se
 Unmodified official macOS aarch64 build. Source code:
 https://github.com/SChernykh/p2pool/releases/tag/$(basename "$P2POOL_DIR" | sed 's/^p2pool-//')
 SRC
+# mxmr : la commande des agents IA, un client sans clé du socket local de l'app (voir cli/).
+cp target/release/mxmr "$APP/Contents/MacOS/mxmr"
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -83,5 +85,7 @@ cat > build/MetalXMR.entitlements <<'ENT'
 ENT
 # Exécutables imbriqués d'abord (P2Pool vérifie les parts avec RandomX, d'où le même allow-jit).
 codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements build/MetalXMR.entitlements "$APP/Contents/MacOS/p2pool"
+# mxmr n'exécute aucun code généré : hardened runtime sans aucune autorisation.
+codesign --force --sign "$SIGN_IDENTITY" --options runtime "$APP/Contents/MacOS/mxmr"
 codesign --force --sign "$SIGN_IDENTITY" --options runtime --entitlements build/MetalXMR.entitlements "$APP"
 echo "OK : $APP"

@@ -124,6 +124,7 @@ extension AppModel {
     defer { switching = false }
     phase = .starting(t("Changement de portefeuille…", "Switching wallet…"))
     if miner.running || p2pool.running { await stopMiner() }
+    await stopAgent()
     await lock(keepWatching: false)
     walletName = name
     UserDefaults.standard.set(name, forKey: "walletName-\(net)")
@@ -136,6 +137,21 @@ extension AppModel {
     let mapped = folded.map { ($0.isASCII && ($0.isLetter || $0.isNumber)) ? $0 : "-" }
     let slug = String(mapped).split(separator: "-").joined(separator: "-")
     return String(slug.prefix(32))
+  }
+
+  /// Crée le wallet courant de ce réseau avec les clés d'un wallet mainnet : même phrase secrète,
+  /// même mot de passe. `source` : nom du wallet mainnet (vide : celui par défaut).
+  func useMainnetKeys(source: String, password: String) async throws {
+    let res = try await Core.call(
+      "wallet_from_net", ["net": net, "wallet": walletName, "from_net": "mainnet", "from_wallet": source, "password": password])
+    wallet = WalletInfo(res)
+    enrollTouchID(password)
+    enter()
+  }
+
+  /// Wallets mainnet dont les clés peuvent servir sur un autre réseau.
+  func mainnetWallets() async -> [String] {
+    (try? await Core.call("wallet_list", ["net": "mainnet"])["wallets"] as? [String]) ?? []
   }
 
   func walletTitle(_ name: String) -> String {
@@ -245,6 +261,10 @@ extension AppModel {
         notify(t("Part P2Pool trouvée", "P2Pool share found"), t("\(p2pool.sharesFound) depuis le démarrage", "\(p2pool.sharesFound) since start"))
       }
       lastShares = p2pool.sharesFound
+    }
+    if miner.solo, miner.accepted > lastBlocks {
+      notify(t("Bloc trouvé", "Block found"), t("La récompense arrive dans le portefeuille ; elle est dépensable après 60 blocs.", "The reward is on its way to the wallet; it can be spent after 60 blocks."))
+      lastBlocks = miner.accepted
     }
   }
 
