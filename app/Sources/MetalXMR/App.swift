@@ -54,6 +54,10 @@ struct RootView: View {
       case .ready: MainView()
       }
     }
+    .overlay(alignment: .bottom) {
+      // Hors de l'écran principal (qui a sa carte Mises à jour), l'état reste visible ici.
+      if model.phase != .ready { UpdateFooter().padding(.bottom, 22) }
+    }
     .foregroundStyle(.white)
   }
 }
@@ -218,6 +222,38 @@ struct Sidebar: View {
     HStack(spacing: 8) {
       Image(systemName: icon).font(.system(size: 11)).foregroundStyle(tint).frame(width: 16)
       Text(text).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+    }
+  }
+}
+
+/// Pied de page des écrans d'accueil et de déverrouillage : version et mise à jour disponible.
+struct UpdateFooter: View {
+  @EnvironmentObject var model: AppModel
+  @EnvironmentObject var updater: Updater
+
+  var body: some View {
+    switch updater.state {
+    case .ready(let release, _):
+      HStack(spacing: 12) {
+        Image(systemName: "arrow.down.circle.fill").foregroundStyle(Theme.good)
+        Text(t("MetalXMR \(release.version) est prête", "MetalXMR \(release.version) is ready")).font(.system(size: 13))
+        Button(t("Redémarrer et installer", "Restart and install")) { Task { await model.installUpdate() } }
+          .buttonStyle(.pillSmallPrimary)
+      }
+      .padding(.leading, 16).padding(.trailing, 6).padding(.vertical, 6)
+      .background(Theme.card, in: Capsule())
+      .overlay(Capsule().strokeBorder(Theme.cardStroke))
+    case .downloading(let release, let fraction):
+      Text(t("Téléchargement de la mise à jour \(release.version)… \(Int(fraction * 100)) %",
+             "Downloading update \(release.version)… \(Int(fraction * 100)) %"))
+        .font(.system(size: 12)).foregroundStyle(Theme.secondary)
+    case .installing:
+      Text(t("Installation de la mise à jour…", "Installing the update…")).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+    case .upToDate:
+      Text(t("MetalXMR \(updater.currentVersion) · à jour", "MetalXMR \(updater.currentVersion) · up to date"))
+        .font(.system(size: 12)).foregroundStyle(Theme.tertiary)
+    default:
+      Text("MetalXMR \(updater.currentVersion)").font(.system(size: 12)).foregroundStyle(Theme.tertiary)
     }
   }
 }
