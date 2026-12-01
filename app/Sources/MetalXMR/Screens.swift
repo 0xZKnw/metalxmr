@@ -426,6 +426,18 @@ struct SettingsView: View {
         }
         Card {
           VStack(alignment: .leading, spacing: 12) {
+            Text(t("Réseau", "Network")).font(.system(size: 15, weight: .medium))
+            Segments(
+              selection: Binding(get: { model.net }, set: { new in Task { await model.switchNet(new) } }),
+              options: [("mainnet", "Mainnet"), ("stagenet", t("Stagenet (essai)", "Stagenet (test)"))])
+            Text(t(
+              "Chaque réseau a son propre portefeuille. Changer de réseau verrouille le portefeuille et arrête le minage. Les XMR de stagenet n'ont aucune valeur : c'est un réseau d'essai.",
+              "Each network has its own wallet. Switching locks the wallet and stops mining. Stagenet XMR have no value: it is a test network."))
+              .caption()
+          }
+        }
+        Card {
+          VStack(alignment: .leading, spacing: 12) {
             Text(t("Langue", "Language")).font(.system(size: 15, weight: .medium))
             Segments(
               selection: $model.language,

@@ -413,6 +413,8 @@ final class AppModel: ObservableObject {
 
   func switchNet(_ new: String) async {
     guard new != net else { return }
+    // P2Pool et le mineur versent à l'adresse du réseau quitté : on les arrête.
+    if miner.running || p2pool.running { await stopMiner() }
     await lock()
     net = new
     UserDefaults.standard.set(new, forKey: "net")
