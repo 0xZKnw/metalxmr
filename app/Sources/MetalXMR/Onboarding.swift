@@ -52,7 +52,7 @@ struct OnboardingView: View {
           Card {
             VStack(alignment: .leading, spacing: 14) {
               Text(t("Lecture seule", "View-only")).font(.system(size: 20, weight: .medium))
-              Text(t("Suit le solde et les paiements reçus d'un portefeuille dont les clés restent sur une autre machine. Ne peut rien signer.", "Follows the balance and incoming payments of a wallet whose keys stay on another machine. Cannot sign anything."))
+              Text(t("Suit un solde sans pouvoir dépenser.", "Follows a balance without being able to spend."))
                 .caption()
               passwordFields
               ViewOnlyRestoreForm(password: $password, passwordValid: passwordValid) { password = ""; confirm = "" }
@@ -74,8 +74,8 @@ struct OnboardingView: View {
       Button(t("Restaurer depuis 25 mots", "Restore from 25 words")) { step = .restore }.buttonStyle(.pillSecondary)
       Button(t("Suivre en lecture seule", "Follow view-only")) { step = .viewOnly }.buttonStyle(.pillSecondary)
       Text(model.net == "mainnet"
-        ? t("Mainnet : de vrais XMR. Commencez par un petit montant.", "Mainnet: real XMR. Start with a small amount.")
-        : t("Stagenet : un réseau d'essai dont les XMR n'ont aucune valeur, idéal pour découvrir l'app.", "Stagenet: a test network whose XMR have no value, ideal for trying the app."))
+        ? t("De vrais XMR : commencez petit.", "Real XMR: start small.")
+        : t("Réseau d'essai, sans valeur.", "Test network, no value."))
         .caption().multilineTextAlignment(.center).padding(.top, 6)
     }
     .padding(.top, 20)
@@ -87,7 +87,7 @@ struct OnboardingView: View {
   @ViewBuilder private var passwordFields: some View {
     SecureField(t("Mot de passe (10 caractères minimum)", "Password (10 characters minimum)"), text: $password).field()
     SecureField(t("Confirmer le mot de passe", "Confirm password"), text: $confirm).field()
-    Text(t("Il chiffre le portefeuille sur ce Mac : choisissez-le long, c'est la seule protection si le fichier est copié. Il est impossible de le récupérer : seule la phrase de 25 mots restaure vos fonds.", "It encrypts the wallet on this Mac: make it long, it is the only protection if the file is copied. It cannot be recovered: only the 25-word phrase restores your funds."))
+    Text(t("Irrécupérable : seule la phrase de 25 mots restaure vos fonds.", "It cannot be recovered: only the 25-word phrase restores your funds."))
       .caption()
     if model.touchIDAvailable {
       Toggle(isOn: $model.touchIDWanted) {
@@ -138,7 +138,7 @@ struct OnboardingView: View {
           // Les 25 mots sont à l'écran : la fenêtre sort des captures, comme à la sauvegarde.
           .background(ScreenCaptureGuard())
         TextField(t("Hauteur de bloc de création (optionnel)", "Creation block height (optional)"), text: $height).field()
-        Text(t("La hauteur évite de scanner toute la chaîne. Sans elle, la première synchronisation peut durer plusieurs heures.", "The height avoids scanning the whole chain. Without it, the first sync can take several hours."))
+        Text(t("Sans elle, la première synchronisation peut durer des heures.", "Without it, the first sync can take hours."))
           .caption()
         passwordFields
         ErrorText(text: error)
@@ -232,7 +232,7 @@ struct UnlockView: View {
         .buttonStyle(.plain)
         .disabled(busy)
         .padding(.top, 14)
-        Text(t("Posez votre doigt sur Touch ID", "Place your finger on Touch ID"))
+        Text(busy ? t("Posez votre doigt sur Touch ID", "Place your finger on Touch ID") : t("Cliquez pour déverrouiller", "Click to unlock"))
           .font(.system(size: 15)).foregroundStyle(Theme.secondary)
         ErrorText(text: error)
         Button(t("Utiliser le mot de passe", "Use password")) { showPassword = true }
@@ -242,14 +242,9 @@ struct UnlockView: View {
     }
     .frame(maxWidth: 340)
     .padding(30)
-    .onAppear {
-      focused = true
-      // À l'ouverture (et après un verrouillage), l'empreinte est demandée d'emblée.
-      if model.touchIDReady, NSApp.isActive { Task { await touchID() } }
-    }
-    .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-      if model.touchIDReady, !usePassword, !busy { Task { await touchID() } }
-    }
+    // Touch ID ne se déclenche jamais seul : sa fenêtre passe au-dessus de tout, y compris quand
+    // l'app se verrouille en arrière-plan. Il faut cliquer sur l'empreinte.
+    .onAppear { focused = true }
     .onChange(of: showPassword) { _, now in if now { focused = true } }
   }
 
