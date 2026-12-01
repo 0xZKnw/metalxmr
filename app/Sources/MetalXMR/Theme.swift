@@ -284,14 +284,28 @@ struct MnemonicGrid: View {
 }
 
 /// Marque MetalXMR : un X formé de deux capsules croisées.
+/// Logo Monero, le même que l'icône de l'app (app/Icon/render.swift) : disque orange en haut,
+/// gris en bas, le M laissé en creux.
 struct Logo: View {
   var size: CGFloat = 26
+
   var body: some View {
-    ZStack {
-      Capsule().frame(width: size * 0.3, height: size * 1.1).rotationEffect(.degrees(45))
-      Capsule().frame(width: size * 0.3, height: size * 1.1).rotationEffect(.degrees(-45)).opacity(0.55)
+    Canvas { context, canvas in
+      // Repère d'origine du logo : un disque de 3756 de diamètre.
+      let k = canvas.width / 3756
+      context.clip(to: Path(ellipseIn: CGRect(origin: .zero, size: canvas)))
+      func fill(_ points: [(CGFloat, CGFloat)], _ color: Color) {
+        var path = Path()
+        path.addLines(points.map { CGPoint(x: $0.0 * k, y: $0.1 * k) })
+        path.closeSubpath()
+        context.fill(path, with: .color(color))
+      }
+      fill([(0, 0), (3756, 0), (3756, 2471), (3099, 2471), (3099, 891), (1878, 2112),
+            (657, 891), (657, 2471), (0, 2471)], Color(red: 0.949, green: 0.408, blue: 0.133))
+      fill([(0, 2854), (1064, 2854), (1064, 1859), (1878, 2673), (2692, 1859),
+            (2692, 2854), (3756, 2854), (3756, 3756), (0, 3756)], Color(red: 0.302, green: 0.302, blue: 0.302))
     }
     .frame(width: size, height: size)
-    .foregroundStyle(.white)
+    .accessibilityLabel("MetalXMR")
   }
 }
