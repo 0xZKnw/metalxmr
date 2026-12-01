@@ -223,11 +223,20 @@ final class AppModel: ObservableObject {
 
   let updater = Updater()
 
-  /// Verrouille, arrête le mineur, lance l'installeur puis quitte : il relancera la nouvelle version.
+  /// Lance l'installeur, arrête le mineur, verrouille puis quitte : l'installeur relancera la
+  /// nouvelle version.
   func installUpdate() async {
-    if miner.running { await stopMiner() }
-    await lock()
+    // D'abord l'installeur : l'écran passe aussitôt à « Installation… », et un échec de
+    // vérification laisse l'app telle quelle au lieu de la verrouiller pour rien.
     guard await updater.beginInstallation() else { return }
+    syncTask?.cancel()
+    // Une synchro en cours garde le wallet jusqu'à la fin de son lot : on n'attend pas plus de
+    // quelques secondes. Le coffre est écrit de façon atomique, et la sortie du processus efface
+    // de toute façon les clés de la mémoire. L'installeur, lui, abandonne au bout de 30 s.
+    await waitAtMost(seconds: 4) { [self] in
+      if miner.running { await stopMiner() }
+      await lock()
+    }
     DispatchQueue.main.asyncAfter(deadline: .now() + 2) { Darwin.exit(EXIT_SUCCESS) }
     NSApplication.shared.terminate(nil)
   }
@@ -558,6 +567,29 @@ final class AppModel: ObservableObject {
       })
     {
       observers.append(monitor)
+    }
+  }
+}
+
+/// Attend la fin de `operation`, ou `seconds` secondes au plus ; au-delà, l'opération continue
+/// en arrière-plan sans bloquer l'appelant.
+@MainActor
+func waitAtMost(seconds: Double, _ operation: @escaping @MainActor () async -> Void) async {
+  final class Once { var done = false }
+  let once = Once()
+  await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+    let finish: @MainActor () -> Void = {
+      guard !once.done else { return }
+      once.done = true
+      continuation.resume()
+    }
+    Task { @MainActor in
+      await operation()
+      finish()
+    }
+    Task { @MainActor in
+      try? await Task.sleep(for: .seconds(seconds))
+      finish()
     }
   }
 }

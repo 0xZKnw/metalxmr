@@ -256,6 +256,10 @@ struct UpdateFooter: View {
         .font(.system(size: 12)).foregroundStyle(Theme.secondary)
     case .installing:
       Text(t("Installation de la mise à jour…", "Installing the update…")).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+    case .failed(let message):
+      Text(t("Mise à jour impossible : \(message)", "Update failed: \(message)"))
+        .font(.system(size: 12)).foregroundStyle(Theme.warn).multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
     case .upToDate:
       Text(t("MetalXMR \(updater.currentVersion) · à jour", "MetalXMR \(updater.currentVersion) · up to date"))
         .font(.system(size: 12)).foregroundStyle(Theme.tertiary)
