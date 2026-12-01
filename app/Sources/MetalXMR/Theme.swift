@@ -189,6 +189,45 @@ extension View {
   }
 }
 
+/// Bouton « i » : l'explication détaillée s'ouvre à la demande au lieu d'occuper l'écran.
+struct InfoButton: View {
+  let text: String
+  @State private var shown = false
+
+  var body: some View {
+    Button { shown.toggle() } label: {
+      Image(systemName: "info.circle").font(.system(size: 13)).foregroundStyle(Theme.tertiary)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(t("En savoir plus", "Learn more"))
+    .popover(isPresented: $shown, arrowEdge: .bottom) {
+      Text(text)
+        .font(.system(size: 13)).lineSpacing(3)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: 320, alignment: .leading)
+        .padding(16)
+    }
+  }
+}
+
+/// Titre de carte, avec son explication derrière un bouton « i ».
+struct CardTitle: View {
+  let title: String
+  var info: String?
+
+  init(_ title: String, info: String? = nil) {
+    self.title = title
+    self.info = info
+  }
+
+  var body: some View {
+    HStack(spacing: 7) {
+      Text(title).font(.system(size: 15, weight: .medium))
+      if let info { InfoButton(text: info) }
+    }
+  }
+}
+
 struct ErrorText: View {
   let text: String?
   var body: some View {

@@ -56,7 +56,7 @@ struct RootView: View {
           Text(message).font(.system(size: 15)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
           Button(t("Réessayer", "Try again")) { Task { await model.start() } }.buttonStyle(.pill).padding(.top, 8)
           Button(t("Continuer hors ligne", "Continue offline")) { Task { await model.startOffline() } }.buttonStyle(.pillSecondary)
-          Text(t("Hors ligne : pas de solde ni d'envoi, mais vous pouvez créer un portefeuille et signer des transactions préparées sur une autre machine.", "Offline: no balance and no sending, but you can create a wallet and sign transactions prepared on another machine."))
+          Text(t("Pour créer un portefeuille et signer, sans solde ni envoi.", "To create a wallet and sign, with no balance or sending."))
             .caption().multilineTextAlignment(.center)
         }
         .frame(maxWidth: 360)

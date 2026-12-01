@@ -49,15 +49,13 @@ struct ContactsView: View {
       }
       Card {
         VStack(alignment: .leading, spacing: 12) {
-          Text(t("Nouveau contact", "New contact")).font(.system(size: 15, weight: .medium))
+          CardTitle(t("Nouveau contact", "New contact"), info: t("Le carnet est enregistré dans le coffre chiffré : il n'est lisible qu'une fois le portefeuille déverrouillé. Une adresse déjà connue est simplement renommée.", "The address book is stored in the encrypted vault: it can only be read once the wallet is unlocked. A known address is simply renamed."))
           TextField(t("Nom", "Name"), text: $name).field()
           TextField(t("Adresse Monero", "Monero address"), text: $address, axis: .vertical)
             .lineLimit(2 ... 4).font(.system(size: 13, design: .monospaced)).field()
           ErrorText(text: error)
           Button(t("Ajouter", "Add")) { Task { await add() } }.buttonStyle(.pillSmallPrimary)
             .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty || address.isEmpty)
-          Text(t("Le carnet est enregistré dans le coffre chiffré : il n'est lisible qu'une fois le portefeuille déverrouillé. Une adresse déjà connue est simplement renommée.", "The address book is stored in the encrypted vault: it can only be read once the wallet is unlocked. A known address is simply renamed."))
-            .caption()
         }
       }
       .frame(width: 340)
@@ -86,14 +84,10 @@ struct OfflineView: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
-      Card {
-        VStack(alignment: .leading, spacing: 8) {
-          Text(t("Comment ça marche", "How it works")).font(.system(size: 15, weight: .medium))
-          Text(t(
-            "Les clés restent sur une machine sans réseau ; une autre, connectée, suit le solde en lecture seule. 1. Ici, exportez le fichier de lecture seule et ouvrez-le sur la machine connectée (Nouveau portefeuille → Lecture seule). 2. Là-bas, « Envoyer » produit un fichier à signer. 3. Ici, signez-le. 4. Là-bas, importez la transaction signée : elle part sur le réseau.",
-            "The keys stay on a machine with no network; another, connected one follows the balance view-only. 1. Here, export the view-only file and open it on the connected machine (New wallet → View-only). 2. There, “Send” produces a file to sign. 3. Here, sign it. 4. There, import the signed transaction: it goes out to the network."))
-            .caption()
-        }
+      HStack(spacing: 7) {
+        Text(t("Les clés restent ici, sans réseau. Une autre machine suit le solde et diffuse.", "The keys stay here, with no network. Another machine follows the balance and broadcasts."))
+          .font(.system(size: 13)).foregroundStyle(Theme.secondary)
+        InfoButton(text: t("Les clés restent sur une machine sans réseau ; une autre, connectée, suit le solde en lecture seule. 1. Ici, exportez le fichier de lecture seule et ouvrez-le sur la machine connectée (Nouveau portefeuille → Lecture seule). 2. Là-bas, « Envoyer » produit un fichier à signer. 3. Ici, signez-le. 4. Là-bas, importez la transaction signée : elle part sur le réseau.", "The keys stay on a machine with no network; another, connected one follows the balance view-only. 1. Here, export the view-only file and open it on the connected machine (New wallet → View-only). 2. There, “Send” produces a file to sign. 3. Here, sign it. 4. There, import the signed transaction: it goes out to the network."))
       }
       ErrorText(text: error)
       if let message {
@@ -110,7 +104,7 @@ struct OfflineView: View {
     VStack(spacing: 18) {
       Card {
         VStack(alignment: .leading, spacing: 12) {
-          Text(t("Signer une transaction", "Sign a transaction")).font(.system(size: 15, weight: .medium))
+          CardTitle(t("Signer une transaction", "Sign a transaction"), info: t("Ces montants sont recalculés ici à partir du fichier, avec vos clés : c'est exactement ce qui sera signé, quoi qu'ait affiché l'autre machine.\n\nLe fichier vient de « Envoyer » sur la machine en lecture seule.", "These amounts are recomputed here from the file, with your keys: this is exactly what will be signed, whatever the other machine displayed.\n\nThe file comes from “Send” on the view-only machine."))
           if let review {
             Text(t("Vous signez", "You are signing")).font(.system(size: 13)).foregroundStyle(Theme.secondary)
             AmountText(amount: review.amount, size: 30)
@@ -133,31 +127,24 @@ struct OfflineView: View {
               }
               .buttonStyle(.pillSmall)
             }
-            Text(t("Ces montants sont recalculés ici à partir du fichier, avec vos clés : c'est exactement ce qui sera signé, quoi qu'ait affiché l'autre machine.", "These amounts are recomputed here from the file, with your keys: this is exactly what will be signed, whatever the other machine displayed."))
-              .caption()
           } else {
             Button(t("Ouvrir un fichier à signer…", "Open a file to sign…")) { Task { await openUnsigned() } }.buttonStyle(.pillSmall)
-            Text(t("Le fichier vient de « Envoyer » sur la machine en lecture seule.", "The file comes from “Send” on the view-only machine.")).caption()
           }
         }
       }
       Card {
         VStack(alignment: .leading, spacing: 12) {
-          Text(t("Images de clé", "Key images")).font(.system(size: 15, weight: .medium))
+          CardTitle(t("Images de clé", "Key images"), info: t("La machine en lecture seule ne sait pas ce qui a déjà été dépensé. Elle exporte ses sorties ; ce fichier-ci lui renvoie de quoi reconnaître les dépenses. Le mot de passe ci-contre est requis.", "The view-only machine cannot tell what was already spent. It exports its outputs; this file gives it what it needs to recognise spends. The password on the right is required."))
           Button(t("Calculer pour un fichier de sorties…", "Compute for an outputs file…")) { Task { await keyImages() } }
             .buttonStyle(.pillSmall).disabled(password.isEmpty)
-          Text(t("La machine en lecture seule ne sait pas ce qui a déjà été dépensé. Elle exporte ses sorties ; ce fichier-ci lui renvoie de quoi reconnaître les dépenses. Le mot de passe ci-contre est requis.", "The view-only machine cannot tell what was already spent. It exports its outputs; this file gives it what it needs to recognise spends. The password on the right is required."))
-            .caption()
         }
       }
     }
     Card {
       VStack(alignment: .leading, spacing: 12) {
-        Text(t("Fichier de lecture seule", "View-only file")).font(.system(size: 15, weight: .medium))
+        CardTitle(t("Fichier de lecture seule", "View-only file"), info: t("Ce fichier contient la clé de vue secrète : qui l'obtient voit tous vos paiements reçus et votre solde, sans pouvoir rien dépenser. Ne le donnez qu'à vos propres appareils.", "This file contains the secret view key: whoever gets it sees all your incoming payments and your balance, but cannot spend anything. Only give it to your own devices."))
         SecureField(t("Mot de passe", "Password"), text: $password).field()
         Button(t("Exporter…", "Export…")) { Task { await exportViewOnly() } }.buttonStyle(.pillSmall).disabled(password.isEmpty)
-        Text(t("Ce fichier contient la clé de vue secrète : qui l'obtient voit tous vos paiements reçus et votre solde, sans pouvoir rien dépenser. Ne le donnez qu'à vos propres appareils.", "This file contains the secret view key: whoever gets it sees all your incoming payments and your balance, but cannot spend anything. Only give it to your own devices."))
-          .caption()
       }
     }
     .frame(width: 340)
@@ -167,18 +154,14 @@ struct OfflineView: View {
   @ViewBuilder private var viewOnlySide: some View {
     Card {
       VStack(alignment: .leading, spacing: 12) {
-        Text(t("Dépenses déjà faites", "Past spends")).font(.system(size: 15, weight: .medium))
+        CardTitle(t("Dépenses déjà faites", "Past spends"), info: t("Sans cela, un portefeuille en lecture seule compte comme disponibles des sorties déjà dépensées ailleurs. L'import relance un scan depuis la hauteur de départ.", "Without this, a view-only wallet counts outputs already spent elsewhere as available. The import restarts a scan from the starting height."))
         Button(t("1. Exporter mes sorties…", "1. Export my outputs…")) { Task { await exportOutputs() } }.buttonStyle(.pillSmall)
         Button(t("2. Importer les images de clé…", "2. Import key images…")) { Task { await importImages() } }.buttonStyle(.pillSmall)
-        Text(t("Sans cela, un portefeuille en lecture seule compte comme disponibles des sorties déjà dépensées ailleurs. L'import relance un scan depuis la hauteur de départ.", "Without this, a view-only wallet counts outputs already spent elsewhere as available. The import restarts a scan from the starting height."))
-          .caption()
       }
     }
     Card {
       VStack(alignment: .leading, spacing: 12) {
-        Text(t("Envoyer", "Send")).font(.system(size: 15, weight: .medium))
-        Text(t("Préparez l'envoi dans « Envoyer » : le fichier à signer s'enregistre là, et la transaction signée s'y importe.", "Prepare the payment in “Send”: the file to sign is saved there, and the signed transaction is imported there."))
-          .caption()
+        CardTitle(t("Envoyer", "Send"), info: t("Préparez l'envoi dans « Envoyer » : le fichier à signer s'enregistre là, et la transaction signée s'y importe.", "Prepare the payment in “Send”: the file to sign is saved there, and the signed transaction is imported there."))
       }
     }
     .frame(width: 340)
@@ -292,7 +275,7 @@ struct MiningStatsCard: View {
     Card {
       VStack(alignment: .leading, spacing: 14) {
         HStack {
-          Text(t("Hashrate et gains", "Hashrate and earnings")).font(.system(size: 15, weight: .medium))
+          CardTitle(t("Hashrate et gains", "Hashrate and earnings"), info: t("L'estimation est une moyenne à long terme, calculée avec la difficulté du réseau et la récompense de bloc actuelles. Avec P2Pool les paiements arrivent par à-coups : plusieurs jours peuvent passer sans rien. Les montants reçus sont les récompenses de minage vues par ce portefeuille.", "The estimate is a long-run average, computed from the current network difficulty and block reward. With P2Pool payouts come in bursts: several days can go by with nothing. Amounts received are the mining rewards this wallet has seen."))
           Spacer()
           if model.hashHistory.count > 1 {
             Text(t("dernière heure", "last hour")).font(.system(size: 12)).foregroundStyle(Theme.tertiary)
@@ -306,12 +289,8 @@ struct MiningStatsCard: View {
                sub: model.expectedPerDay(hashrate: rate).flatMap { model.fiatText(String($0)) })
           stat(t("Reçu en 7 jours", "Received in 7 days"), "\(xmr(earned.week)) XMR", sub: model.fiatText(String(earned.week)))
           stat(t("Reçu au total", "Received in total"), "\(xmr(earned.total)) XMR",
-               sub: t("\(earned.count) paiements", "\(earned.count) payouts"))
+               sub: earned.count == 1 ? t("1 paiement", "1 payout") : t("\(earned.count) paiements", "\(earned.count) payouts"))
         }
-        Text(t(
-          "L'estimation est une moyenne à long terme, calculée avec la difficulté du réseau et la récompense de bloc actuelles. Avec P2Pool les paiements arrivent par à-coups : plusieurs jours peuvent passer sans rien. Les montants reçus sont les récompenses de minage vues par ce portefeuille.",
-          "The estimate is a long-run average, computed from the current network difficulty and block reward. With P2Pool payouts come in bursts: several days can go by with nothing. Amounts received are the mining rewards this wallet has seen."))
-          .caption()
       }
     }
   }
@@ -333,7 +312,7 @@ struct MiningScheduleCard: View {
   var body: some View {
     Card {
       VStack(alignment: .leading, spacing: 12) {
-        Text(t("Quand miner", "When to mine")).font(.system(size: 15, weight: .medium))
+        CardTitle(t("Quand miner", "When to mine"), info: t("Hors plage, le minage reste lancé mais suspendu, et reprend seul. Miner au lancement garde l'adresse principale du portefeuille en clair dans les réglages de l'app (elle est déjà publique sur la sidechain P2Pool) ; le portefeuille, lui, reste verrouillé.", "Outside the set hours mining stays started but paused, and resumes by itself. Mining at launch keeps the wallet's main address unencrypted in the app's settings (it is already public on the P2Pool sidechain); the wallet itself stays locked."))
         Toggle(isOn: $model.scheduleOn) { Text(t("Seulement sur une plage horaire", "Only during set hours")).font(.system(size: 14)) }
           .toggleStyle(.switch).tint(Theme.good)
         if model.scheduleOn {
@@ -358,10 +337,6 @@ struct MiningScheduleCard: View {
         }
         .toggleStyle(.switch).tint(Theme.good)
         ErrorText(text: model.loginItemError)
-        Text(t(
-          "Hors plage, le minage reste lancé mais suspendu, et reprend seul. Miner au lancement garde l'adresse principale du portefeuille en clair dans les réglages de l'app (elle est déjà publique sur la sidechain P2Pool) ; le portefeuille, lui, reste verrouillé.",
-          "Outside the set hours mining stays started but paused, and resumes by itself. Mining at launch keeps the wallet's main address unencrypted in the app's settings (it is already public on the P2Pool sidechain); the wallet itself stays locked."))
-          .caption()
       }
     }
   }
@@ -373,7 +348,7 @@ struct BenchCard: View {
   var body: some View {
     Card {
       VStack(alignment: .leading, spacing: 12) {
-        Text(t("Mesure sur ce Mac", "Benchmark on this Mac")).font(.system(size: 15, weight: .medium))
+        CardTitle(t("Mesure sur ce Mac", "Benchmark on this Mac"), info: t("Construit le dataset RandomX (2 Gio) puis mesure chaque profil pendant 4 s, sans pool ni réseau. Le minage doit être arrêté.", "Builds the RandomX dataset (2 GiB) then measures each profile for 4 s, with no pool and no network. Mining must be stopped."))
         if !model.bench.isEmpty {
           HStack(alignment: .top, spacing: 24) {
             ForEach([("eco", t("Éco", "Eco")), ("balanced", t("Équilibré", "Balanced")), ("max", "Maximum")], id: \.0) { key, name in
@@ -389,8 +364,6 @@ struct BenchCard: View {
           Task { await model.runBench() }
         }
         .buttonStyle(.pillSmall).disabled(model.benchBusy || model.miner.running)
-        Text(t("Construit le dataset RandomX (2 Gio) puis mesure chaque profil pendant 4 s, sans pool ni réseau. Le minage doit être arrêté.", "Builds the RandomX dataset (2 GiB) then measures each profile for 4 s, with no pool and no network. Mining must be stopped."))
-          .caption()
       }
     }
   }
@@ -410,7 +383,7 @@ struct NodesCard: View {
     Card {
       VStack(alignment: .leading, spacing: 12) {
         HStack {
-          Text(t("Nœud Monero", "Monero node")).font(.system(size: 15, weight: .medium))
+          CardTitle(t("Nœud Monero", "Monero node"), info: t("Le nœud ne voit jamais vos clés ni vos montants, et Tor lui cache votre adresse IP. Les connexions en clair hors .onion sont refusées.", "The node never sees your keys or amounts, and Tor hides your IP address from it. Cleartext connections outside .onion are refused."))
           Spacer()
           Button(t("Mesurer", "Measure")) { for url in listed { Task { await model.pingNode(url) } } }
             .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(Theme.secondary)
@@ -439,12 +412,6 @@ struct NodesCard: View {
             .disabled(busy || node.trimmingCharacters(in: .whitespaces).isEmpty)
         }
         ErrorText(text: error)
-        Text(model.usesDefaultNodes
-          ? t("Nœuds publics par défaut. Ajoutez le vôtre (ou une adresse .onion) pour ne plus dépendre d'eux : dès qu'un nœud est ajouté, les nœuds publics ne sont plus utilisés.", "Default public nodes. Add your own (or a .onion address) to stop depending on them: as soon as one node is added, public nodes are no longer used.")
-          : t("Vos nœuds sont essayés dans l'ordre ; si celui en cours ne répond plus trois fois de suite, l'app passe au suivant. Retirez-les tous pour revenir aux nœuds publics.", "Your nodes are tried in order; if the current one fails three times in a row, the app moves to the next. Remove them all to go back to the public nodes."))
-          .caption()
-        Text(t("Le nœud ne voit jamais vos clés ni vos montants, et Tor lui cache votre adresse IP. Les connexions en clair hors .onion sont refusées.", "The node never sees your keys or amounts, and Tor hides your IP address from it. Cleartext connections outside .onion are refused."))
-          .caption()
       }
     }
   }
@@ -483,7 +450,7 @@ struct WalletsCard: View {
   var body: some View {
     Card {
       VStack(alignment: .leading, spacing: 12) {
-        Text(t("Portefeuilles", "Wallets")).font(.system(size: 15, weight: .medium))
+        CardTitle(t("Portefeuilles", "Wallets"), info: t("Chaque portefeuille a sa phrase secrète, son mot de passe et son coffre. En ouvrir un autre verrouille celui-ci. « Créer » ouvre l'écran de création, où l'on peut aussi restaurer 25 mots ou suivre un portefeuille en lecture seule.", "Each wallet has its own secret phrase, password and vault. Opening another one locks this one. “Create” opens the creation screen, where you can also restore 25 words or follow a wallet view-only."))
         ForEach(model.walletNames, id: \.self) { wallet in
           HStack(spacing: 10) {
             Image(systemName: wallet == model.walletName ? "checkmark.circle.fill" : "circle")
@@ -500,8 +467,6 @@ struct WalletsCard: View {
           Button(t("Créer", "Create")) { Task { await model.switchWallet(slug) } }.buttonStyle(.pillSmall)
             .disabled(slug.isEmpty || model.walletNames.contains(slug))
         }
-        Text(t("Chaque portefeuille a sa phrase secrète, son mot de passe et son coffre. En ouvrir un autre verrouille celui-ci. « Créer » ouvre l'écran de création, où l'on peut aussi restaurer 25 mots ou suivre un portefeuille en lecture seule.", "Each wallet has its own secret phrase, password and vault. Opening another one locks this one. “Create” opens the creation screen, where you can also restore 25 words or follow a wallet view-only."))
-          .caption()
       }
     }
   }
@@ -514,15 +479,11 @@ struct PrivacyCard: View {
   var body: some View {
     Card {
       VStack(alignment: .leading, spacing: 12) {
-        Text(t("Sécurité et confort", "Security and comfort")).font(.system(size: 15, weight: .medium))
+        CardTitle(t("Sécurité et confort", "Security and comfort"), info: t("Sur mainnet, chaque bloc qui contient un paiement pour vous (et un bloc au hasard par lot) doit porter un vrai travail de minage, vérifié sur ce Mac. Un nœud ne peut alors plus inventer un paiement sans sacrifier un bloc entier. Ne vérifie pas les transactions elles-mêmes : votre propre nœud reste la meilleure garantie.\n\nLe solde est à jour dès le déverrouillage. En échange, la clé de vue (qui lit les paiements reçus, sans pouvoir dépenser) reste en mémoire quand l'app est verrouillée ; la clé de dépense et le mot de passe, eux, sont toujours effacés.\n\nDésactivé par défaut. Activé, l'app demande le cours XMR à Kraken toutes les dix minutes, via Tor, sur des circuits à part : la requête ne contient ni adresse ni montant. Affiché sur mainnet seulement.\n\nOu, depuis un autre logiciel : l'adresse principale et la clé de vue secrète.", "On mainnet, every block that contains a payment to you (and one random block per batch) must carry real mining work, verified on this Mac. A node can then no longer make up a payment without sacrificing a whole block. It does not verify the transactions themselves: your own node remains the best guarantee.\n\nThe balance is up to date as soon as you unlock. In exchange, the view key (which reads incoming payments, and cannot spend) stays in memory while the app is locked; the spend key and the password are still wiped.\n\nOff by default. When on, the app asks Kraken for the XMR price every ten minutes, through Tor, on separate circuits: the request contains no address and no amount. Shown on mainnet only.\n\nOr, from other software: the primary address and the secret view key."))
         Toggle(isOn: $model.powCheck) { Text(t("Vérifier la preuve de travail des blocs", "Verify the blocks' proof of work")).font(.system(size: 14)) }
           .toggleStyle(.switch).tint(Theme.good)
-        Text(t("Sur mainnet, chaque bloc qui contient un paiement pour vous (et un bloc au hasard par lot) doit porter un vrai travail de minage, vérifié sur ce Mac. Un nœud ne peut alors plus inventer un paiement sans sacrifier un bloc entier. Ne vérifie pas les transactions elles-mêmes : votre propre nœud reste la meilleure garantie.", "On mainnet, every block that contains a payment to you (and one random block per batch) must carry real mining work, verified on this Mac. A node can then no longer make up a payment without sacrificing a whole block. It does not verify the transactions themselves: your own node remains the best guarantee."))
-          .caption()
         Toggle(isOn: $model.syncWhileLocked) { Text(t("Synchroniser pendant le verrouillage", "Keep syncing while locked")).font(.system(size: 14)) }
           .toggleStyle(.switch).tint(Theme.good)
-        Text(t("Le solde est à jour dès le déverrouillage. En échange, la clé de vue (qui lit les paiements reçus, sans pouvoir dépenser) reste en mémoire quand l'app est verrouillée ; la clé de dépense et le mot de passe, eux, sont toujours effacés.", "The balance is up to date as soon as you unlock. In exchange, the view key (which reads incoming payments, and cannot spend) stays in memory while the app is locked; the spend key and the password are still wiped."))
-          .caption()
         Toggle(isOn: $model.notifications) { Text(t("Notifications (paiement reçu, part trouvée)", "Notifications (payment received, share found)")).font(.system(size: 14)) }
           .toggleStyle(.switch).tint(Theme.good)
         Toggle(isOn: $menuBar) { Text(t("Icône dans la barre de menus", "Menu bar icon")).font(.system(size: 14)) }
@@ -530,8 +491,6 @@ struct PrivacyCard: View {
         Divider().overlay(Color.white.opacity(0.08))
         Text(t("Valeur en monnaie courante", "Value in fiat currency")).font(.system(size: 14))
         Segments(selection: $model.fiat, options: [("off", t("Aucune", "None")), ("eur", "EUR"), ("usd", "USD")])
-        Text(t("Désactivé par défaut. Activé, l'app demande le cours XMR à Kraken toutes les dix minutes, via Tor, sur des circuits à part : la requête ne contient ni adresse ni montant. Affiché sur mainnet seulement.", "Off by default. When on, the app asks Kraken for the XMR price every ten minutes, through Tor, on separate circuits: the request contains no address and no amount. Shown on mainnet only."))
-          .caption()
       }
     }
   }
@@ -589,7 +548,6 @@ struct ViewOnlyRestoreForm: View {
         if file != nil { Button(t("Retirer", "Remove")) { file = nil }.buttonStyle(.plain).font(.system(size: 13)) }
       }
       if file == nil {
-        Text(t("Ou, depuis un autre logiciel : l'adresse principale et la clé de vue secrète.", "Or, from other software: the primary address and the secret view key.")).caption()
         TextField(t("Adresse principale", "Primary address"), text: $address, axis: .vertical)
           .lineLimit(2 ... 3).font(.system(size: 13, design: .monospaced)).field()
         TextField(t("Clé de vue secrète (64 caractères)", "Secret view key (64 characters)"), text: $viewKey)

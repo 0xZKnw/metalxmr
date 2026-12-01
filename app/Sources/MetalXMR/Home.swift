@@ -215,9 +215,9 @@ struct ConnectionCard: View {
         } else {
           header(icon: "shield.lefthalf.filled", tint: Theme.good, title: t("Connexion protégée", "Protected connection"))
           if model.directSync {
-            Text(t("Envois et mises à jour passent par Tor ; les blocs sont téléchargés en direct (synchronisation rapide). Le nœud ne voit ni vos clés, ni vos adresses, ni vos montants.", "Payments and updates go through Tor; blocks are downloaded directly (fast sync). The node never sees your keys, addresses or amounts.")).caption()
+            Text(t("Envois par Tor · blocs en direct", "Payments through Tor · blocks direct")).caption()
           } else {
-            Text(t("Tout le trafic passe par Tor : le nœud ne voit ni votre adresse IP, ni vos clés, ni vos montants.", "All traffic goes through Tor: the node never sees your IP address, your keys or your amounts.")).caption()
+            Text(t("Tout passe par Tor", "Everything goes through Tor")).caption()
           }
         }
       }

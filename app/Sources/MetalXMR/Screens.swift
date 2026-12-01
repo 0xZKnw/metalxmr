@@ -106,19 +106,15 @@ struct ReceiveView: View {
         }
         Card {
           VStack(alignment: .leading, spacing: 10) {
-            Text(t("Libellé de cette adresse", "Label for this address")).font(.system(size: 15, weight: .medium))
+            CardTitle(t("Libellé de cette adresse", "Label for this address"), info: t("Le libellé reste dans le coffre chiffré de ce Mac : il n'est jamais envoyé. Il apparaît à côté des paiements reçus sur cette adresse.\n\nDonnez une sous-adresse différente à chaque payeur : ils ne peuvent ni les relier entre elles, ni remonter à votre adresse principale.", "The label stays in this Mac's encrypted vault: it is never sent anywhere. It shows next to payments received on this address.\n\nGive each payer a different subaddress: they can neither link them together nor trace them back to your primary address."))
             HStack(spacing: 10) {
               TextField(t("Par exemple : boutique, salaire, Alice", "For example: shop, salary, Alice"), text: $label).field()
                 .onSubmit { Task { await model.setLabel(index: selected, label: label) } }
               Button(t("Enregistrer", "Save")) { Task { await model.setLabel(index: selected, label: label) } }
                 .buttonStyle(.pillSmall).disabled(label == (entry?.label ?? ""))
             }
-            Text(t("Le libellé reste dans le coffre chiffré de ce Mac : il n'est jamais envoyé. Il apparaît à côté des paiements reçus sur cette adresse.", "The label stays in this Mac's encrypted vault: it is never sent anywhere. It shows next to payments received on this address."))
-              .caption()
           }
         }
-        Text(t("Donnez une sous-adresse différente à chaque payeur : ils ne peuvent ni les relier entre elles, ni remonter à votre adresse principale.", "Give each payer a different subaddress: they can neither link them together nor trace them back to your primary address."))
-          .caption().padding(.horizontal, 8)
       }
     }
     .onAppear { label = entry?.label ?? "" }
@@ -170,21 +166,13 @@ struct SendView: View {
                 .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.good)
               Text(sentTx).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondary)
                 .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
-              Text(t("Elle apparaîtra dans l'activité, puis se confirmera en 20 minutes environ.", "It will show up in your activity, then confirm in about 20 minutes.")).caption()
             }
           }
         } else {
-          Card {
-            VStack(alignment: .leading, spacing: 10) {
-              Text(t("Récapitulatif", "Summary")).font(.system(size: 15, weight: .medium))
-              Text(t("Renseignez le destinataire et le montant, puis « Continuer » : les frais exacts s'affichent ici avant toute signature.", "Enter the recipient and the amount, then “Continue”: the exact fee is shown here before anything is signed."))
-                .caption()
-            }
-          }
+          Label(t("Un envoi Monero est irréversible : vérifiez l'adresse.", "A Monero payment cannot be reversed: check the address."), systemImage: "exclamationmark.shield")
+            .font(.system(size: 13)).foregroundStyle(Theme.secondary).padding(.horizontal, 6).padding(.top, 6)
         }
         if model.wallet.viewOnly { signedImport }
-        Text(t("Une transaction Monero est irréversible. Vérifiez l'adresse caractère par caractère : un logiciel malveillant peut remplacer une adresse copiée.", "Monero transactions cannot be reversed. Check the address character by character: malware can swap a copied address."))
-          .caption().padding(.horizontal, 8)
       }
       .frame(width: 340)
     }
@@ -278,8 +266,7 @@ struct SendView: View {
           // Lecture seule : la transaction part se faire signer sur la machine hors ligne.
           Button(exported ? t("Fichier enregistré", "File saved") : t("Enregistrer le fichier à signer", "Save the file to sign")) { Task { await export() } }
             .buttonStyle(.pill).disabled(busy)
-          Text(t("Ce portefeuille est en lecture seule. Portez ce fichier sur la machine qui détient les clés (écran « Hors ligne »), signez-le, puis rapportez ici la transaction signée.", "This wallet is view-only. Take this file to the machine that holds the keys (“Offline” screen), sign it there, then bring the signed transaction back here."))
-            .caption()
+          Text(t("À signer sur la machine qui détient les clés, écran « Hors ligne ».", "Sign it on the machine that holds the keys, “Offline” screen.")).caption()
         } else if signWithTouchID {
           // Signer exige l'empreinte ou le mot de passe : un Mac laissé déverrouillé ne suffit pas.
           Button { Task { await commit() } } label: {
@@ -308,10 +295,8 @@ struct SendView: View {
   private var signedImport: some View {
     Card {
       VStack(alignment: .leading, spacing: 10) {
-        Text(t("Transaction signée hors ligne", "Transaction signed offline")).font(.system(size: 15, weight: .medium))
+        CardTitle(t("Transaction signée hors ligne", "Transaction signed offline"), info: t("Choisissez le fichier produit par la machine hors ligne : la transaction est envoyée au réseau via Tor.", "Choose the file produced by the offline machine: the transaction is sent to the network through Tor."))
         Button(t("Importer et diffuser…", "Import and broadcast…")) { Task { await publish() } }.buttonStyle(.pillSmall).disabled(busy)
-        Text(t("Choisissez le fichier produit par la machine hors ligne : la transaction est envoyée au réseau via Tor.", "Choose the file produced by the offline machine: the transaction is sent to the network through Tor."))
-          .caption()
       }
     }
   }
@@ -410,6 +395,7 @@ struct SendView: View {
 
 struct MiningView: View {
   @EnvironmentObject var model: AppModel
+  @State private var tab = "stats"
 
   var body: some View {
     VStack(spacing: 18) {
@@ -435,65 +421,58 @@ struct MiningView: View {
       }
       ErrorText(text: model.minerError)
 
-      if model.usesP2Pool && model.p2pool.running {
-        P2PoolCard()
-      }
-      MiningStatsCard()
+      Segments(selection: $tab, options: [("stats", t("Activité", "Activity")), ("setup", t("Réglages", "Setup"))])
+        .frame(width: 300).frame(maxWidth: .infinity, alignment: .leading)
 
-      HStack(alignment: .top, spacing: 18) {
-        Card {
-          VStack(alignment: .leading, spacing: 14) {
-            Text(t("Puissance", "Power")).font(.system(size: 15, weight: .medium))
-            Segments(
-              selection: $model.profile,
-              options: [("eco", t("Éco", "Eco")), ("balanced", t("Équilibré", "Balanced")), ("max", "Maximum"), ("auto", "Auto")])
-            Text(profileHelp).caption()
-            if model.profile == "auto" {
-              HStack(spacing: 10) {
-                Text(t("Inactif :", "When idle:")).font(.system(size: 13)).foregroundStyle(Theme.secondary)
-                Segments(selection: $model.boostProfile, options: [("balanced", t("Équilibré", "Balanced")), ("max", "Maximum")])
+      if tab == "stats" {
+        if model.usesP2Pool && model.p2pool.running { P2PoolCard() }
+        MiningStatsCard()
+      } else {
+        HStack(alignment: .top, spacing: 18) {
+          VStack(spacing: 18) {
+            Card {
+              VStack(alignment: .leading, spacing: 14) {
+                CardTitle(t("Puissance", "Power"), info: profileInfo)
+                Segments(
+                  selection: $model.profile,
+                  options: [("eco", t("Éco", "Eco")), ("balanced", t("Équilibré", "Balanced")), ("max", "Maximum"), ("auto", "Auto")])
+                if model.profile == "auto" {
+                  HStack(spacing: 10) {
+                    Text(t("Mac inactif", "When idle")).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+                    Segments(selection: $model.boostProfile, options: [("balanced", t("Équilibré", "Balanced")), ("max", "Maximum")])
+                  }
+                }
+                Toggle(isOn: $model.pauseOnBattery) {
+                  Text(t("Suspendre sur batterie", "Pause on battery")).font(.system(size: 14))
+                }
+                .toggleStyle(.switch).tint(Theme.good)
               }
             }
-            Divider().overlay(Color.white.opacity(0.08))
-            Toggle(isOn: $model.pauseOnBattery) {
-              Text(t("Suspendre sur batterie", "Pause on battery")).font(.system(size: 14))
+            Card {
+              VStack(alignment: .leading, spacing: 12) {
+                CardTitle("Pool", info: poolInfo)
+                TextField(t("hôte:port", "host:port"), text: $model.pool).field().disabled(model.miner.running)
+              }
             }
-            .toggleStyle(.switch).tint(Theme.good)
-            Text(t("Le minage se suspend aussi de lui-même si le Mac surchauffe.", "Mining also pauses by itself if the Mac overheats.")).caption()
+            BenchCard()
           }
-        }
-        MiningScheduleCard()
-      }
-      HStack(alignment: .top, spacing: 18) {
-        BenchCard()
-        Card {
-          VStack(alignment: .leading, spacing: 12) {
-            Text("Pool").font(.system(size: 15, weight: .medium))
-            TextField(t("hôte:port", "host:port"), text: $model.pool).field().disabled(model.miner.running)
-            Text(t("Par défaut : P2Pool intégré (127.0.0.1:3333), lancé avec le minage sur la sidechain nano, faite pour les petits hashrates. Pool décentralisé, sans frais ni tiers de confiance : les gains arrivent directement à l'adresse principale du portefeuille, qui est publique sur la sidechain. P2Pool passe lui aussi par Tor : ni ses pairs ni les nœuds Monero ne voient votre adresse IP. Un pool distant est joint via Tor et doit être en .onion ou tls://.", "Default: built-in P2Pool (127.0.0.1:3333), started with mining on the nano sidechain, made for small hashrates. Decentralized, no fees, no trusted third party: rewards go straight to the wallet's main address, which is public on the sidechain. P2Pool goes through Tor too: neither its peers nor the Monero nodes see your IP address. A remote pool is reached through Tor and must be .onion or tls://."))
-              .caption()
-            Text(t("\(model.cores.p) cœurs performants · \(model.cores.e) efficaces · \(model.cpuInfo)", "\(model.cores.p) performance cores · \(model.cores.e) efficiency · \(model.cpuInfo)"))
-              .font(.system(size: 12)).foregroundStyle(Theme.tertiary)
-          }
+          MiningScheduleCard()
         }
       }
     }
+  }
+
+  private var poolInfo: String {
+    t("Par défaut : P2Pool intégré (127.0.0.1:3333), sur la sidechain nano, faite pour les petits hashrates. Décentralisé, sans frais : les gains arrivent directement à l'adresse principale du portefeuille, qui est publique sur la sidechain. P2Pool passe par Tor. Un pool distant est joint via Tor et doit être en .onion ou tls://.\n\n\(model.cores.p) cœurs performants · \(model.cores.e) efficaces · \(model.cpuInfo)",
+      "Default: built-in P2Pool (127.0.0.1:3333), on the nano sidechain, made for small hashrates. Decentralized, no fees: rewards go straight to the wallet's main address, which is public on the sidechain. P2Pool goes through Tor. A remote pool is reached through Tor and must be .onion or tls://.\n\n\(model.cores.p) performance cores · \(model.cores.e) efficiency · \(model.cpuInfo)")
+  }
+
+  private var profileInfo: String {
+    t("Éco : \(model.cores.e) cœurs efficaces en tâche de fond, silencieux.\nÉquilibré : \(model.cores.p) cœurs performants, le meilleur compromis.\nMaximum : tous les cœurs, avec de la chauffe.\nAuto : Éco tant que vous utilisez le Mac ; après 3 min d'inactivité, sur secteur, passe au niveau choisi.\n\nLe minage se suspend de lui-même si le Mac surchauffe.",
+      "Eco: \(model.cores.e) efficiency cores in the background, quiet.\nBalanced: \(model.cores.p) performance cores, the best trade-off.\nMaximum: every core, with some heat.\nAuto: Eco while you use the Mac; after 3 idle minutes, plugged in, it steps up to the chosen level.\n\nMining pauses by itself if the Mac overheats.")
   }
 
   private var statusLine: String { model.minerStatusText }
-
-  private var profileHelp: String {
-    switch model.profile {
-    case "eco": t("\(model.cores.e) cœurs efficaces en tâche de fond. Silencieux, le Mac reste fluide. Environ 600 H/s sur un M5.", "\(model.cores.e) efficiency cores in the background. Quiet, the Mac stays smooth. About 600 H/s on an M5.")
-    case "max": t("Les \(model.cores.p + model.cores.e) cœurs à fond : environ 4 100 H/s sur un M5, avec de la chauffe.", "All \(model.cores.p + model.cores.e) cores flat out: about 4,100 H/s on an M5, with some heat.")
-    case "auto":
-      (model.autoBoosting
-        ? t("En boost : le Mac est inactif depuis 3 min et branché. ", "Boosting: the Mac has been idle for 3 min and is plugged in. ")
-        : t("En Éco pour l'instant. ", "Eco for now. "))
-        + t("Éco tant que vous utilisez le Mac ; après 3 min sans clavier ni souris, sur secteur et sans surchauffe, passe au niveau choisi, puis revient en Éco dès que vous touchez le Mac.", "Eco while you use the Mac; after 3 min without keyboard or mouse, plugged in and not too hot, it steps up to the chosen level, and drops back to Eco as soon as you touch the Mac.")
-    default: t("\(model.cores.p) cœurs performants : le meilleur compromis, environ 2 400 H/s sur un M5.", "\(model.cores.p) performance cores: the best trade-off, about 2,400 H/s on an M5.")
-    }
-  }
 
   private func stat(_ label: String, _ value: String) -> some View {
     VStack(alignment: .leading, spacing: 4) {
@@ -514,7 +493,7 @@ struct P2PoolCard: View {
         HStack(spacing: 10) {
           Image(systemName: p.status == "ready" ? "point.3.connected.trianglepath.dotted" : "arrow.triangle.2.circlepath")
             .foregroundStyle(p.status == "ready" ? Theme.good : Theme.secondary)
-          Text("P2Pool nano").font(.system(size: 15, weight: .medium))
+          CardTitle("P2Pool nano", info: t("Une part est trouvée en moyenne toutes les quelques heures à ~4 kH/s ; elle compte environ 18 h. Les gains arrivent dans le portefeuille quand la sidechain trouve un bloc Monero, puis se débloquent après 60 confirmations.", "A share is found every few hours on average at ~4 kH/s; it counts for about 18 h. Rewards reach the wallet when the sidechain finds a Monero block, and unlock after 60 confirmations."))
           Text(statusText).font(.system(size: 13)).foregroundStyle(Theme.secondary)
           Spacer()
         }
@@ -525,10 +504,6 @@ struct P2PoolCard: View {
           stat(t("Pairs", "Peers"), "\(p.peers)")
           stat(t("Sidechain", "Sidechain"), p.poolHashrate > 0 ? "\(hashrate(p.poolHashrate)) · \(p.poolMiners) \(t("mineurs", "miners"))" : "—")
         }
-        Text(t(
-          "Une part est trouvée en moyenne toutes les quelques heures à ~4 kH/s ; elle compte environ 18 h. Les gains arrivent dans le portefeuille quand la sidechain trouve un bloc Monero, puis se débloquent après 60 confirmations.",
-          "A share is found every few hours on average at ~4 kH/s; it counts for about 18 h. Rewards reach the wallet when the sidechain finds a Monero block, and unlock after 60 confirmations."))
-          .caption()
       }
     }
   }
@@ -561,103 +536,118 @@ struct SettingsView: View {
   @State private var words: [String] = []
   @State private var seedError: String?
 
+  @State private var tab = "general"
+
   var body: some View {
-    HStack(alignment: .top, spacing: 18) {
-      VStack(spacing: 18) {
-        NodesCard()
-        Card {
-          VStack(alignment: .leading, spacing: 12) {
-            Text(t("Synchronisation", "Sync")).font(.system(size: 15, weight: .medium))
-            Toggle(isOn: $model.fastSync) {
-              Text(t("Synchronisation rapide (sans Tor)", "Fast sync (without Tor)")).font(.system(size: 14))
+    VStack(alignment: .leading, spacing: 18) {
+      Segments(selection: $tab, options: [
+        ("general", t("Général", "General")), ("network", t("Réseau", "Network")),
+        ("wallet", t("Portefeuille", "Wallet")), ("updates", t("Mises à jour", "Updates")),
+      ])
+      .frame(width: 520)
+      HStack(alignment: .top, spacing: 18) {
+        switch tab {
+        case "network":
+          NodesCard()
+          VStack(spacing: 18) {
+            Card {
+              VStack(alignment: .leading, spacing: 12) {
+                CardTitle(t("Synchronisation", "Sync"), info: syncInfo)
+                Toggle(isOn: $model.fastSync) {
+                  Text(t("Synchronisation rapide (sans Tor)", "Fast sync (without Tor)")).font(.system(size: 14))
+                }
+                .toggleStyle(.switch).tint(Theme.good)
+              }
             }
-            .toggleStyle(.switch).tint(Theme.good)
-            Text(t("Les blocs sont téléchargés en HTTPS direct, environ deux fois plus vite qu'à travers Tor. Les nœuds voient alors votre adresse IP et l'ancienneté de votre portefeuille, mais jamais vos adresses ni vos montants : les blocs entiers sont scannés sur ce Mac. Envois, frais et mises à jour passent toujours par Tor. Sans effet avec un nœud .onion.", "Blocks are downloaded over direct HTTPS, about twice as fast as through Tor. The nodes then see your IP address and how old your wallet is, but never your addresses or amounts: whole blocks are scanned on this Mac. Payments, fees and updates always go through Tor. No effect with a .onion node."))
-              .caption()
-            Text(t("Un nœud public ne peut pas dépenser vos fonds, mais il peut mentir : afficher un paiement reçu qui n'existe pas, ou affaiblir l'anonymat de vos envois. Pour des montants importants, utilisez votre propre nœud.", "A public node cannot spend your funds, but it can lie: show an incoming payment that does not exist, or weaken the anonymity of what you send. For large amounts, use your own node."))
-              .caption()
-          }
-        }
-        Card {
-          VStack(alignment: .leading, spacing: 12) {
-            Text(t("Réseau", "Network")).font(.system(size: 15, weight: .medium))
-            Segments(
-              selection: Binding(get: { model.net }, set: { new in Task { await model.switchNet(new) } }),
-              options: [("mainnet", "Mainnet"), ("stagenet", t("Stagenet (essai)", "Stagenet (test)"))])
-            Text(t(
-              "Chaque réseau a son propre portefeuille. Changer de réseau verrouille le portefeuille et arrête le minage. Les XMR de stagenet n'ont aucune valeur : c'est un réseau d'essai.",
-              "Each network has its own wallet. Switching locks the wallet and stops mining. Stagenet XMR have no value: it is a test network."))
-              .caption()
-          }
-        }
-        Card {
-          VStack(alignment: .leading, spacing: 12) {
-            Text(t("Langue", "Language")).font(.system(size: 15, weight: .medium))
-            Segments(
-              selection: $model.language,
-              options: [("system", t("Système", "System")), ("fr", "Français"), ("en", "English")])
-          }
-        }
-        Card {
-          VStack(alignment: .leading, spacing: 12) {
-            Toggle(isOn: $model.touchIDWanted) {
-              Label(t("Déverrouiller avec Touch ID", "Unlock with Touch ID"), systemImage: "touchid")
-                .font(.system(size: 15, weight: .medium))
+            Card {
+              VStack(alignment: .leading, spacing: 12) {
+                CardTitle(t("Réseau Monero", "Monero network"), info: t("Chaque réseau a son propre portefeuille. Changer de réseau verrouille le portefeuille et arrête le minage. Les XMR de stagenet n'ont aucune valeur.", "Each network has its own wallet. Switching locks the wallet and stops mining. Stagenet XMR have no value."))
+                Segments(
+                  selection: Binding(get: { model.net }, set: { new in Task { await model.switchNet(new) } }),
+                  options: [("mainnet", "Mainnet"), ("stagenet", t("Stagenet (essai)", "Stagenet (test)"))])
+              }
             }
-            .toggleStyle(.switch).tint(Theme.good)
-            .disabled(!model.touchIDAvailable)
-            Text(touchIDHelp).caption()
           }
-        }
-        Card {
-          VStack(alignment: .leading, spacing: 12) {
-            Text(t("Verrouillage automatique", "Auto-lock")).font(.system(size: 15, weight: .medium))
-            Segments(selection: $model.autoLockMinutes, options: [(1, "1 min"), (5, "5 min"), (15, "15 min"), (30, "30 min")])
-            Text(t("Le portefeuille se verrouille aussi dès que l'écran se met en veille ou que la session est verrouillée. Les clés sont alors effacées de la mémoire.", "The wallet also locks as soon as the display sleeps or the session is locked. Keys are then wiped from memory."))
-              .caption()
+        case "wallet":
+          VStack(spacing: 18) {
+            WalletsCard()
+            RescanCard()
           }
-        }
-      }
-      VStack(spacing: 18) {
-      WalletsCard()
-      PrivacyCard()
-      if !model.wallet.viewOnly {
-      Card {
-        VStack(alignment: .leading, spacing: 12) {
-          Text(t("Phrase secrète", "Secret phrase")).font(.system(size: 15, weight: .medium))
-          if words.isEmpty {
-            SecureField(t("Mot de passe", "Password"), text: $password).field().onSubmit { Task { await reveal() } }
-            ErrorText(text: seedError)
-            Button(t("Afficher les 25 mots", "Show the 25 words")) { Task { await reveal() } }.buttonStyle(.pillSmall).disabled(password.isEmpty)
+          if !model.wallet.viewOnly {
+            Card {
+              VStack(alignment: .leading, spacing: 12) {
+                CardTitle(t("Phrase secrète", "Secret phrase"), info: t("À n'afficher que dans un lieu privé. La fenêtre est exclue des captures d'écran tant que les mots sont visibles.", "Only show it somewhere private. The window is excluded from screenshots while the words are visible."))
+                if words.isEmpty {
+                  SecureField(t("Mot de passe", "Password"), text: $password).field().onSubmit { Task { await reveal() } }
+                  ErrorText(text: seedError)
+                  Button(t("Afficher les 25 mots", "Show the 25 words")) { Task { await reveal() } }.buttonStyle(.pillSmall).disabled(password.isEmpty)
+                } else {
+                  MnemonicGrid(words: words)
+                  Button(t("Masquer", "Hide")) { words = [] }.buttonStyle(.pillSmall)
+                }
+              }
+            }
+          }
+        case "updates":
+          if model.offline {
+            Text(t("Indisponible hors ligne.", "Unavailable offline.")).caption()
           } else {
-            MnemonicGrid(words: words)
-            Button(t("Masquer", "Hide")) { words = [] }.buttonStyle(.pillSmall)
+            UpdatesCard().frame(maxWidth: 560)
           }
-          Text(t("À n'afficher que dans un lieu privé. La fenêtre est exclue des captures d'écran tant que les mots sont visibles.", "Only show it somewhere private. The window is excluded from screenshots while the words are visible."))
-            .caption()
+        default:
+          VStack(spacing: 18) {
+            Card {
+              VStack(alignment: .leading, spacing: 12) {
+                CardTitle(t("Langue", "Language"))
+                Segments(
+                  selection: $model.language,
+                  options: [("system", t("Système", "System")), ("fr", "Français"), ("en", "English")])
+              }
+            }
+            Card {
+              VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 7) {
+                  Toggle(isOn: $model.touchIDWanted) {
+                    Label(t("Déverrouiller avec Touch ID", "Unlock with Touch ID"), systemImage: "touchid")
+                      .font(.system(size: 15, weight: .medium))
+                  }
+                  .toggleStyle(.switch).tint(Theme.good)
+                  .disabled(!model.touchIDAvailable)
+                  InfoButton(text: touchIDInfo)
+                }
+                if let status = touchIDStatus { Text(status).caption() }
+              }
+            }
+            Card {
+              VStack(alignment: .leading, spacing: 12) {
+                CardTitle(t("Verrouillage automatique", "Auto-lock"), info: t("Le portefeuille se verrouille aussi dès que l'écran se met en veille ou que la session est verrouillée. Les clés sont alors effacées de la mémoire.", "The wallet also locks as soon as the display sleeps or the session is locked. Keys are then wiped from memory."))
+                Segments(selection: $model.autoLockMinutes, options: [(1, "1 min"), (5, "5 min"), (15, "15 min"), (30, "30 min")])
+              }
+            }
+          }
+          PrivacyCard()
         }
-      }
-      }
-      RescanCard()
-      if !model.offline { UpdatesCard() }
       }
     }
     .onDisappear { words = [] }
   }
 
-  private var touchIDHelp: String {
-    if !model.touchIDAvailable {
-      return t(
-        "Touch ID n'est pas disponible sur ce Mac (pas de capteur ou aucune empreinte enregistrée).",
-        "Touch ID is not available on this Mac (no sensor or no fingerprint enrolled).")
-    }
+  private var syncInfo: String {
+    t("Les blocs sont téléchargés en HTTPS direct, environ deux fois plus vite qu'à travers Tor. Les nœuds voient alors votre adresse IP et l'ancienneté de votre portefeuille, jamais vos adresses ni vos montants. Envois, frais et mises à jour passent toujours par Tor. Sans effet avec un nœud .onion.\n\nUn nœud public ne peut pas dépenser vos fonds, mais il peut mentir. Pour des montants importants, utilisez votre propre nœud.",
+      "Blocks are downloaded over direct HTTPS, about twice as fast as through Tor. The nodes then see your IP address and how old your wallet is, never your addresses or amounts. Payments, fees and updates always go through Tor. No effect with a .onion node.\n\nA public node cannot spend your funds, but it can lie. For large amounts, use your own node.")
+  }
+
+  /// État de Touch ID quand il demande une action ; rien quand tout va bien.
+  private var touchIDStatus: String? {
+    if !model.touchIDAvailable { return t("Indisponible sur ce Mac.", "Not available on this Mac.") }
     if model.touchIDWanted && !model.touchIDReady {
-      return t(
-        "S'activera au prochain déverrouillage par mot de passe.",
-        "Will turn on the next time you unlock with your password.")
+      return t("S'activera au prochain déverrouillage par mot de passe.", "Turns on the next time you unlock with your password.")
     }
-    return t(
-      "Le mot de passe est chiffré par une clé du Secure Enclave que seule votre empreinte débloque. Ajouter ou retirer une empreinte désactive Touch ID jusqu'au prochain mot de passe. Ne posez le doigt que sur une demande que vous avez vous-même déclenchée dans MetalXMR : un autre programme peut afficher la même.",
+    return nil
+  }
+
+  private var touchIDInfo: String {
+    t("Le mot de passe est chiffré par une clé du Secure Enclave que seule votre empreinte débloque. Ajouter ou retirer une empreinte désactive Touch ID jusqu'au prochain mot de passe. Ne posez le doigt que sur une demande que vous avez vous-même déclenchée dans MetalXMR : un autre programme peut afficher la même.",
       "Your password is encrypted with a Secure Enclave key that only your fingerprint unlocks. Adding or removing a fingerprint turns Touch ID off until you next enter your password. Only touch the sensor for a request you triggered yourself in MetalXMR: another program can show the same one.")
   }
 
@@ -694,7 +684,7 @@ struct RescanCard: View {
   var body: some View {
     Card {
       VStack(alignment: .leading, spacing: 12) {
-        Text(t("Rescanner la chaîne", "Rescan the chain")).font(.system(size: 15, weight: .medium))
+        CardTitle(t("Rescanner la chaîne", "Rescan the chain"), info: t("Efface le solde et l'historique lus sur la chaîne, puis les relit depuis ce bloc. À utiliser si un nœud a affiché des paiements faux ou en a caché, de préférence après avoir changé de nœud. Vos clés et vos adresses ne changent pas.", "Erases the balance and history read from the chain, then reads them again from that block. Use it if a node showed payments that do not exist or hid some, ideally after switching nodes. Your keys and addresses do not change."))
         TextField(
           t("Depuis le bloc (vide : \(grouped(model.wallet.restoreHeight)))", "From block (empty: \(grouped(model.wallet.restoreHeight)))"),
           text: $height
@@ -703,10 +693,6 @@ struct RescanCard: View {
         ErrorText(text: error)
         Button(busy ? "…" : (done ? t("Rescan lancé", "Rescan started") : t("Rescanner", "Rescan"))) { Task { await rescan() } }
           .buttonStyle(.pillSmall).disabled(busy || password.isEmpty || from == nil)
-        Text(t(
-          "Efface le solde et l'historique lus sur la chaîne, puis les relit depuis ce bloc. À utiliser si un nœud a affiché des paiements faux ou en a caché, de préférence après avoir changé de nœud. Vos clés et vos adresses ne changent pas.",
-          "Erases the balance and history read from the chain, then reads them again from that block. Use it if a node showed payments that do not exist or hid some, ideally after switching nodes. Your keys and addresses do not change."))
-          .caption()
       }
     }
   }
@@ -735,7 +721,7 @@ struct UpdatesCard: View {
     Card {
       VStack(alignment: .leading, spacing: 12) {
         HStack {
-          Text(t("Mises à jour", "Updates")).font(.system(size: 15, weight: .medium))
+          CardTitle(t("Mises à jour", "Updates"), info: t("Vérifiées au lancement, via Tor. Chaque mise à jour est contrôlée (SHA-256 et signature du développeur) avant d'être installée ; la version précédente est gardée en secours.", "Checked at launch, through Tor. Every update is verified (SHA-256 and developer signature) before it is installed; the previous version is kept as a backup."))
           Spacer()
           Text("v\(updater.currentVersion) (\(updater.currentBuild))").font(.system(size: 12).monospacedDigit())
             .foregroundStyle(Theme.tertiary)
@@ -780,10 +766,6 @@ struct UpdatesCard: View {
         Segments(
           selection: $updater.channel, options: [(.stable, t("Stable", "Stable")), (.beta, t("Bêta", "Beta"))],
           disabled: updater.state.isBusy)
-        Text(t(
-          "Vérifiées au lancement, via Tor. Chaque mise à jour est contrôlée (SHA-256 et signature du développeur) avant d'être installée ; la version précédente est gardée en secours.",
-          "Checked at launch, through Tor. Every update is verified (SHA-256 and developer signature) before it is installed; the previous version is kept as a backup."))
-          .caption()
       }
     }
   }
