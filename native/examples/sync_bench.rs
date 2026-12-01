@@ -63,14 +63,16 @@ fn call(req: serde_json::Value) -> serde_json::Value {
   res["data"].clone()
 }
 
-/// `wallet <dossier vide> <hauteur>` : lots de 1000 blocs depuis `hauteur`, comme dans l'app.
+/// `wallet <dossier vide> <hauteur>` : lots de 3000 blocs depuis `hauteur`, comme dans l'app.
 fn wallet(dir: &str, height: u64) {
   use serde_json::json;
   let password = "mot de passe jetable, 25 car.";
   call(json!({ "cmd": "init", "data_dir": dir }));
   call(json!({ "cmd": "tor_start" }));
   let direct = std::env::var("DIRECT").is_ok();
-  let node = call(json!({ "cmd": "node_connect", "url": "https://node2.monerodevs.org:18089", "direct_sync": direct }));
+  // Mêmes sources que l'app (Nodes.blockSources, mainnet).
+  let sources = ["https://monero.stackwallet.com:18081", "https://mainnet.xmr.kernal.eu:18089", "https://xmr-node.cakewallet.com:18081", "https://xmr.cryptostorm.is:18081"];
+  let node = call(json!({ "cmd": "node_connect", "url": "https://node2.monerodevs.org:18089", "direct_sync": direct, "block_sources": sources }));
   println!("blocs en direct : {}", node["direct_sync"]);
   let mnemonic = call(json!({ "cmd": "wallet_create", "net": "mainnet", "password": password }))["mnemonic"]
     .as_str().unwrap().to_owned();
@@ -79,15 +81,49 @@ fn wallet(dir: &str, height: u64) {
   call(json!({ "cmd": "wallet_restore", "net": "mainnet", "password": password, "mnemonic": mnemonic, "restore_height": height }));
   let start = Instant::now();
   let mut total = 0;
-  for _ in 0 .. 5 {
+  for _ in 0 .. 3 {
     let t = Instant::now();
     let before = call(json!({ "cmd": "wallet_info" }))["scanned_height"].as_u64().unwrap();
-    let res = call(json!({ "cmd": "sync", "max_blocks": 1000 }));
+    let res = call(json!({ "cmd": "sync", "max_blocks": 3000 }));
     let n = res["scanned"].as_u64().unwrap() - before;
     total += n;
     println!("lot : {n} blocs en {:.1} s → {:.1} blocs/s", t.elapsed().as_secs_f64(), n as f64 / t.elapsed().as_secs_f64());
   }
   println!("total : {total} blocs en {:.1} s → {:.1} blocs/s", start.elapsed().as_secs_f64(), total as f64 / start.elapsed().as_secs_f64());
+}
+
+/// `parallel <dossier> <hauteur>` : le composant de l'app (`ParallelBlocks`) avec 4, 8 et 12
+/// connexions, en direct puis via Tor, 2000 blocs à chaque essai (plages distinctes).
+async fn parallel(dir: &std::path::Path, height: usize) {
+  use metalxmr_native::blocks::ParallelBlocks;
+  let ep = Endpoint::parse("https://node2.monerodevs.org:18089", 18089).unwrap();
+  let tor = net::start_tor(dir).await.unwrap();
+  let mut from = height;
+  for direct in [true, false] {
+    for k in [4usize, 8, 12] {
+      let mut daemons = vec![];
+      for _ in 0 .. k {
+        let transport = if direct { NodeTransport::direct(ep.clone()) } else { NodeTransport::new(Some(tor.isolated_client()), ep.clone()) };
+        if let Ok(d) = MoneroDaemon::new(transport).await {
+          daemons.push(d);
+        }
+      }
+      let opened = daemons.len();
+      if opened == 0 {
+        println!("{} {k:>2} connexions : aucune n'a pu s'ouvrir", if direct { "direct" } else { "Tor   " });
+        continue;
+      }
+      let blocks = ParallelBlocks::new(daemons);
+      let t = Instant::now();
+      let res = blocks.contiguous_scannable_blocks(from ..= from + 1999).await;
+      let s = t.elapsed().as_secs_f64();
+      match res {
+        Ok(b) => println!("{} {k:>2} connexions ({opened} ouvertes) : {} blocs en {s:>5.1} s → {:>6.1} blocs/s", if direct { "direct" } else { "Tor   " }, b.len(), b.len() as f64 / s),
+        Err(e) => println!("{} {k:>2} connexions ({opened} ouvertes) : erreur après {s:.1} s : {e}", if direct { "direct" } else { "Tor   " }),
+      }
+      from += 2000;
+    }
+  }
 }
 
 /// `probe <url>…` : pour chaque nœud, 20 blocs en direct et le nombre de requêtes nécessaires
@@ -118,6 +154,9 @@ async fn main() {
   let args: Vec<String> = std::env::args().collect();
   if args.get(1).map(String::as_str) == Some("probe") {
     return probe(&args[2 ..]).await;
+  }
+  if args.get(1).map(String::as_str) == Some("parallel") {
+    return parallel(std::path::Path::new(&args[2]), args[3].parse().unwrap()).await;
   }
   if args.get(1).map(String::as_str) == Some("wallet") {
     // Bout en bout par le moteur de l'app (Tor + scan + sauvegarde), wallet jetable.

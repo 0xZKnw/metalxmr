@@ -104,6 +104,16 @@ enum Nodes {
     ],
     "stagenet": ["https://stagenet.xmr.kernal.eu:38089"],
   ]
+
+  /// Nœuds publics d'où télécharger les blocs en parallèle (un nœud seul plafonne vers
+  /// 100 blocs/s). Utilisés seulement avec les nœuds par défaut, jamais avec un nœud choisi.
+  static let blockSources: [String: [String]] = [
+    "mainnet": defaults["mainnet"]! + [
+      "https://xmr-node.cakewallet.com:18081",
+      "https://xmr.cryptostorm.is:18081",
+    ],
+    "stagenet": defaults["stagenet"]!,
+  ]
 }
 
 @MainActor
@@ -138,8 +148,9 @@ final class AppModel: ObservableObject {
     didSet { UserDefaults.standard.set(profile, forKey: "profile") }
   }
   /// Synchro rapide : les blocs sont téléchargés en HTTPS direct, sans Tor (le reste passe
-  /// toujours par Tor). Activée par défaut, à la demande de l'utilisateur : ~87 blocs/s contre
-  /// ~57 à travers Tor (mesures du 1er décembre 2026, 4 connexions parallèles dans les deux cas).
+  /// toujours par Tor). Activée par défaut : ~250 blocs/s contre ~135 à travers Tor (mainnet,
+  /// 5 nœuds en parallèle, 1er décembre 2026). Règle retenue : Tor par défaut seulement s'il
+  /// perdait 10 % de débit au plus.
   @Published var fastSync: Bool = UserDefaults.standard.object(forKey: "fastSync") as? Bool ?? true {
     didSet {
       UserDefaults.standard.set(fastSync, forKey: "fastSync")
@@ -350,7 +361,8 @@ final class AppModel: ObservableObject {
     var lastError: Error = CoreError(message: t("Aucun nœud configuré pour ce réseau", "No node configured for this network"))
     for url in candidates {
       do {
-        let res = try await Core.call("node_connect", ["url": url, "direct_sync": fastSync])
+        let sources = customNode.isEmpty ? (Nodes.blockSources[net] ?? []).filter { $0 != url } : []
+        let res = try await Core.call("node_connect", ["url": url, "direct_sync": fastSync, "block_sources": sources])
         nodeURL = url
         nodeHeight = res["height"] as? Int ?? 0
         directSync = res["direct_sync"] as? Bool ?? false
@@ -504,7 +516,7 @@ final class AppModel: ObservableObject {
     // Moyenne mobile exponentielle : l'ETA ne saute pas d'un lot à l'autre.
     syncRate = syncRate == 0 ? rate : syncRate * 0.7 + rate * 0.3
     // Vise ~5 s par appel.
-    syncBatch = min(1000, max(50, Int(syncRate * 5)))
+    syncBatch = min(5000, max(50, Int(syncRate * 5)))
   }
 
   // MARK: Envoi

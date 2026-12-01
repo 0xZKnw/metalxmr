@@ -19,7 +19,8 @@ moins d'un bloc par seconde. Tous les nœuds publics testés le 1er décembre 20
 - `monero-interface/src/provides_transactions.rs` : `PrunedTransactionWithPrunableHash::new`
   accepte une transaction v2 sans hash ; `verify_as_possible` ne peut alors pas vérifier son hash.
 
-Résultat mesuré : 20 blocs en 1 requête au lieu de 60 ; ~75 blocs/s à travers Tor au lieu de ~0,7.
+Résultat mesuré : 20 blocs en 1 requête au lieu de 60. Avec le téléchargement parallèle
+(`native/src/blocks.rs`) : ~135 blocs/s à travers Tor et ~250 en direct, au lieu de ~0,7.
 
 ## Ce que ça coûte
 

@@ -16,6 +16,7 @@ use zeroize::{Zeroize, Zeroizing};
 use monero_wallet::interface::prelude::*;
 use metalxmr_core::{format_xmr, parse_xmr, vault, MoneroDaemon, Net, PreparedSend, Wallet};
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{
@@ -38,8 +39,26 @@ struct Node {
   direct_sync: bool,
 }
 
-/// Connexions simultanées pour télécharger les blocs (voir `blocks`).
+/// Connexions simultanées pour télécharger les blocs avec un seul nœud (voir `blocks`).
 const BLOCK_CONNECTIONS: usize = 4;
+/// Avec plusieurs nœuds : connexions par nœud (≤ 3, la limite directe courante par IP).
+const CONNECTIONS_PER_NODE: usize = 2;
+
+/// Alterne les connexions des différents nœuds (nœud 1, nœud 2, …, nœud 1, …) : les tranches
+/// successives d'un lot tombent sur des nœuds différents. `items` : (indice du nœud, connexion).
+fn interleave<T>(items: Vec<(usize, T)>) -> Vec<T> {
+  let mut seen: HashMap<usize, usize> = HashMap::new();
+  let mut ranked: Vec<(usize, usize, T)> = items
+    .into_iter()
+    .map(|(node, item)| {
+      let rank = seen.entry(node).or_default();
+      *rank += 1;
+      (*rank, node, item)
+    })
+    .collect();
+  ranked.sort_by_key(|(rank, node, _)| (*rank, *node));
+  ranked.into_iter().map(|(_, _, item)| item).collect()
+}
 
 enum TorState {
   Off,
@@ -268,19 +287,29 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       }
       let daemon = MoneroDaemon::new(NodeTransport::new(tor, ep.clone())).await.map_err(|e| e.to_string())?;
       let height = daemon.latest_block_number().await.map_err(|e| e.to_string())? + 1;
-      // Blocs : plusieurs connexions en parallèle. Synchro rapide : en HTTPS direct, si le nœud
-      // le permet (ni .onion, ni local, qui ne gagneraient rien) ; sinon chacune sur son propre
-      // circuit Tor. Une connexion qui échoue est simplement laissée de côté.
+      // Blocs : plusieurs connexions en parallèle, réparties sur plusieurs nœuds (un nœud seul
+      // plafonne vers 100 blocs/s, et n'accepte que ~3 connexions directes par IP). Synchro
+      // rapide : en HTTPS direct quand le nœud le permet (ni .onion, ni local) ; sinon chaque
+      // connexion a son propre circuit Tor. Une connexion qui échoue est laissée de côté.
       let wants_direct = req.get("direct_sync").and_then(Value::as_bool).unwrap_or(false);
-      let direct = wants_direct && ep.tls && !ep.is_onion() && !ep.is_local();
-      let connect = |_| {
-        let transport =
-          if direct { NodeTransport::direct(ep.clone()) } else { NodeTransport::new(app.tor_isolated(), ep.clone()) };
-        MoneroDaemon::new(transport)
-      };
-      let mut extra: Vec<Daemon> =
-        futures::future::join_all((0 .. BLOCK_CONNECTIONS).map(connect)).await.into_iter().filter_map(Result::ok).collect();
-      let direct_sync = direct && !extra.is_empty();
+      let mut sources = vec![ep.clone()];
+      for extra in req.get("block_sources").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        if let Ok(e) = Endpoint::parse(extra, 18081) {
+          if e.check_confidential().is_ok() && !sources.contains(&e) {
+            sources.push(e);
+          }
+        }
+      }
+      let per_node = if sources.len() > 1 { CONNECTIONS_PER_NODE } else { BLOCK_CONNECTIONS };
+      let attempts = sources.iter().enumerate().flat_map(|(n, e)| std::iter::repeat_n((n, e.clone()), per_node)).map(|(n, e)| {
+        let direct = wants_direct && e.tls && !e.is_onion() && !e.is_local();
+        let transport = if direct { NodeTransport::direct(e) } else { NodeTransport::new(app.tor_isolated(), e) };
+        async move { MoneroDaemon::new(transport).await.map(|d| (n, d, direct)) }
+      });
+      let opened: Vec<(usize, Daemon, bool)> =
+        futures::future::join_all(attempts).await.into_iter().filter_map(Result::ok).collect();
+      let direct_sync = opened.iter().any(|(_, _, direct)| *direct);
+      let mut extra: Vec<Daemon> = interleave(opened.into_iter().map(|(n, d, _)| (n, d)).collect());
       if extra.is_empty() {
         extra.push(daemon.clone());
       }
@@ -460,7 +489,7 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
 
     "sync" => {
       let daemon = app.blocks_daemon().await?;
-      let max = req.get("max_blocks").and_then(Value::as_u64).unwrap_or(100).clamp(1, 1000);
+      let max = req.get("max_blocks").and_then(Value::as_u64).unwrap_or(100).clamp(1, 5000);
       let before = wallet.scanned_height();
       // Interruptible : `sync` n'attend le réseau qu'avant de toucher à l'état, l'abandonner à un
       // point d'attente laisse donc le wallet intact.
@@ -668,5 +697,18 @@ mod tests {
     assert_eq!(call(json!({ "cmd": "wallet_close" }))["ok"], true);
 
     let _ = std::fs::remove_dir_all(&dir);
+  }
+}
+
+#[cfg(test)]
+mod interleave_tests {
+  use super::interleave;
+
+  #[test]
+  fn alternates_nodes_even_with_missing_connections() {
+    // Nœud 1 n'a ouvert qu'une connexion sur deux.
+    let got = interleave(vec![(0, "a1"), (0, "a2"), (1, "b1"), (2, "c1"), (2, "c2")]);
+    assert_eq!(got, vec!["a1", "b1", "c1", "a2", "c2"]);
+    assert!(interleave::<u8>(vec![]).is_empty());
   }
 }
