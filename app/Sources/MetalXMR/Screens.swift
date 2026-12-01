@@ -444,7 +444,7 @@ struct UpdatesCard: View {
           VStack(alignment: .leading, spacing: 6) {
             Text(t("Nouveautés de \(release.tag)", "What's new in \(release.tag)"))
               .font(.system(size: 13, weight: .medium))
-            Text((try? AttributedString(markdown: release.notes, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(release.notes))
+            Text(Self.notes(release.notes))
               .font(.system(size: 13)).foregroundStyle(Theme.secondary)
               .fixedSize(horizontal: false, vertical: true)
               .textSelection(.enabled)
@@ -476,6 +476,16 @@ struct UpdatesCard: View {
           .caption()
       }
     }
+  }
+
+  /// Notes de version en Markdown, sans liens cliquables : elles viennent de GitHub et ne sont pas
+  /// couvertes par la signature, un compte compromis pourrait y glisser un lien piégé.
+  static func notes(_ raw: String) -> AttributedString {
+    guard var text = try? AttributedString(
+      markdown: raw, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))
+    else { return AttributedString(raw) }
+    for run in text.runs where run.link != nil { text[run.range].link = nil }
+    return text
   }
 
   @ViewBuilder private var statusIcon: some View {

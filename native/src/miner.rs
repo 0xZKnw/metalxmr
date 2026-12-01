@@ -14,7 +14,7 @@ use std::{
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::{
-  io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+  io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
   sync::mpsc,
 };
 
@@ -25,6 +25,11 @@ use crate::{
 
 /// Position du nonce (4 octets) dans le blob de hachage Monero.
 const NONCE_OFFSET: usize = 39;
+/// Taille maximale d'une ligne Stratum : un pool hostile ne peut pas saturer la mémoire en
+/// n'envoyant jamais de fin de ligne.
+const MAX_LINE: usize = 64 * 1024;
+/// Parts en attente d'envoi au pool.
+const SHARE_QUEUE: usize = 256;
 
 /// Profil d'utilisation du processeur.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -143,7 +148,7 @@ fn worker(
   index: usize,
   count: usize,
   qos: Qos,
-  shares: mpsc::UnboundedSender<Share>,
+  shares: mpsc::Sender<Share>,
 ) {
   set_qos(qos);
   let mut vm: Option<(Vm, *const Dataset)> = None;
@@ -196,7 +201,9 @@ fn worker(
 
       // Un hash est valide si ses 8 octets de poids fort (petit-boutiste) sont sous la cible.
       if u64::from_le_bytes(hash[24 ..].try_into().expect("8 octets")) < job.target {
-        let _ = shares.send(Share { job_id: job.id.clone(), nonce, hash });
+        // File bornée : si le pool n'absorbe plus (ou annonce une cible absurde), la part est perdue
+        // plutôt que d'empiler en mémoire.
+        let _ = shares.try_send(Share { job_id: job.id.clone(), nonce, hash });
       }
       nonce = next;
 
@@ -318,7 +325,7 @@ pub struct Miner {
 fn spawn_workers(
   shared: &Arc<Shared>,
   groups: &[(usize, Qos)],
-  shares: &mpsc::UnboundedSender<Share>,
+  shares: &mpsc::Sender<Share>,
 ) -> Vec<JoinHandle<()>> {
   let plan: Vec<Qos> = groups.iter().flat_map(|(n, q)| std::iter::repeat(*q).take(*n)).collect();
   let count = plan.len();
@@ -361,7 +368,7 @@ impl Miner {
       height: 0,
       meter: Meter::default(),
     }));
-    let (tx, rx) = mpsc::unbounded_channel();
+    let (tx, rx) = mpsc::channel(SHARE_QUEUE);
     let workers = spawn_workers(&shared, &groups, &tx);
     let pool = format!("{}:{}", config.pool.host, config.pool.port);
     let net_task = tokio::spawn(stratum_loop(tor, config, shared.clone(), info.clone(), rx));
@@ -432,6 +439,32 @@ impl Drop for Miner {
   }
 }
 
+/// Lit une ligne d'au plus `MAX_LINE` octets. `partial` garde ce qui a déjà été lu : la fonction
+/// peut être annulée (dans un `select!`) puis rappelée sans rien perdre. `None` = fin du flux.
+async fn read_line<R: AsyncBufRead + Unpin>(reader: &mut R, partial: &mut Vec<u8>) -> Result<Option<String>, String> {
+  loop {
+    let available = reader.fill_buf().await.map_err(|e| format!("{} {e}", t("lecture :", "read:")))?;
+    if available.is_empty() {
+      return Ok(None);
+    }
+    let (chunk, done) = match available.iter().position(|b| *b == b'\n') {
+      Some(i) => (&available[.. i], Some(i + 1)),
+      None => (available, None),
+    };
+    if partial.len() + chunk.len() > MAX_LINE {
+      return Err(t("message du pool trop long", "pool message too long").into());
+    }
+    partial.extend_from_slice(chunk);
+    let used = done.unwrap_or(chunk.len());
+    reader.consume(used);
+    if done.is_some() {
+      let line = String::from_utf8_lossy(partial).into_owned();
+      partial.clear();
+      return Ok(Some(line));
+    }
+  }
+}
+
 fn set_status(info: &Mutex<Info>, status: impl Into<String>) {
   info.lock().unwrap().status = status.into();
 }
@@ -441,7 +474,7 @@ async fn stratum_loop(
   config: Config,
   shared: Arc<Shared>,
   info: Arc<Mutex<Info>>,
-  mut shares: mpsc::UnboundedReceiver<Share>,
+  mut shares: mpsc::Receiver<Share>,
 ) {
   let mut backoff = 2u64;
   let mut dataset: Option<Arc<Dataset>> = None;
@@ -470,14 +503,15 @@ async fn stratum_session(
   config: &Config,
   shared: &Arc<Shared>,
   info: &Arc<Mutex<Info>>,
-  shares: &mut mpsc::UnboundedReceiver<Share>,
+  shares: &mut mpsc::Receiver<Share>,
   dataset: &mut Option<Arc<Dataset>>,
 ) -> Result<(), String> {
   let stream = tokio::time::timeout(Duration::from_secs(90), net::connect(tor, &config.pool))
     .await
     .map_err(|_| t("délai de connexion dépassé", "connection timed out").to_string())??;
   let (read, mut write) = tokio::io::split(stream);
-  let mut lines = BufReader::new(read).lines();
+  let mut reader = BufReader::new(read);
+  let mut partial = Vec::new();
 
   let login = json!({
     "id": 1, "jsonrpc": "2.0", "method": "login",
@@ -492,11 +526,8 @@ async fn stratum_session(
 
   loop {
     tokio::select! {
-      line = lines.next_line() => {
-        let Some(line) = line.map_err(|e| format!("{} {e}", t("lecture :", "read:")))? else { return Ok(()) };
-        if line.len() > 1 << 20 {
-          return Err(t("message du pool trop long", "pool message too long").into());
-        }
+      line = read_line(&mut reader, &mut partial) => {
+        let Some(line) = line? else { return Ok(()) };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
 
         if msg.get("method").and_then(Value::as_str) == Some("job") {
@@ -590,7 +621,7 @@ async fn apply_job(
 /// Mesure le hashrate réel d'un profil pendant `secs` secondes (dataset fourni).
 pub fn benchmark(dataset: Arc<Dataset>, groups: &[(usize, Qos)], secs: f64) -> f64 {
   let shared = new_shared();
-  let (tx, _rx) = mpsc::unbounded_channel();
+  let (tx, _rx) = mpsc::channel(SHARE_QUEUE);
   let workers = spawn_workers(&shared, groups, &tx);
   // Cible nulle : aucun hash n'est jamais « valide », on ne fait que compter.
   shared.publish(Some(Arc::new(Job { id: String::new(), blob: vec![0u8; 76], target: 0, dataset })));
@@ -626,6 +657,19 @@ mod tests {
     assert_eq!(parse_target("ffffffffffffff00").unwrap(), 0x00ff_ffff_ffff_ffff);
     assert!(parse_target("00000000").is_none());
     assert!(parse_target("zz").is_none());
+  }
+
+  #[tokio::test]
+  async fn stratum_lines_are_bounded() {
+    let mut partial = Vec::new();
+    let mut ok = BufReader::new(&b"{\"a\":1}\nrest"[..]);
+    assert_eq!(read_line(&mut ok, &mut partial).await.unwrap().as_deref(), Some("{\"a\":1}"));
+
+    let flood = vec![b'x'; MAX_LINE * 4];
+    let mut partial = Vec::new();
+    let mut bad = BufReader::new(flood.as_slice());
+    assert!(read_line(&mut bad, &mut partial).await.is_err());
+    assert!(partial.len() <= MAX_LINE);
   }
 
   #[test]

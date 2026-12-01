@@ -139,7 +139,8 @@ final class AppModel: ObservableObject {
   @Published var touchIDWanted: Bool = UserDefaults.standard.object(forKey: "touchID") as? Bool ?? true {
     didSet {
       UserDefaults.standard.set(touchIDWanted, forKey: "touchID")
-      if !touchIDWanted { Biometrics.remove(dir: dataDir, net: net) }
+      // Désactivé : on oublie le mot de passe de tous les réseaux, pas seulement du réseau courant.
+      if !touchIDWanted { for n in ["mainnet", "stagenet", "testnet"] { Biometrics.remove(dir: dataDir, net: n) } }
       refreshTouchID()
     }
   }

@@ -100,6 +100,9 @@ struct OnboardingView: View {
         Text(t("Restaurer un portefeuille", "Restore a wallet")).font(.system(size: 20, weight: .medium))
         TextField(t("Vos 25 mots, séparés par des espaces", "Your 25 words, separated by spaces"), text: $mnemonic, axis: .vertical)
           .lineLimit(3 ... 5).font(.system(size: 14, design: .monospaced)).field()
+          .autocorrectionDisabled()
+          // Les 25 mots sont à l'écran : la fenêtre sort des captures, comme à la sauvegarde.
+          .background(ScreenCaptureGuard())
         TextField(t("Hauteur de bloc de création (optionnel)", "Creation block height (optional)"), text: $height).field()
         Text(t("La hauteur évite de scanner toute la chaîne. Sans elle, la première synchronisation peut durer plusieurs heures.", "The height avoids scanning the whole chain. Without it, the first sync can take several hours."))
           .caption()

@@ -11,7 +11,7 @@ use std::{
 
 use serde_json::{json, Value};
 use tokio::sync::Mutex as AsyncMutex;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use monero_wallet::interface::prelude::*;
 use metalxmr_core::{format_xmr, parse_xmr, MoneroDaemon, Net, PreparedSend, Wallet};
@@ -42,6 +42,8 @@ pub struct App {
   wallet: AsyncMutex<Option<(Wallet, PathBuf)>>,
   prepared: AsyncMutex<Option<PreparedSend>>,
   miner: Mutex<Option<Miner>>,
+  /// Client Tor réservé aux mises à jour (circuits séparés du nœud et du pool).
+  tor_updates: Mutex<Option<Tor>>,
   /// Octets reçus par le téléchargement de mise à jour en cours.
   download_progress: AtomicU64,
 }
@@ -61,6 +63,7 @@ fn app() -> &'static App {
     wallet: AsyncMutex::new(None),
     prepared: AsyncMutex::new(None),
     miner: Mutex::new(None),
+    tor_updates: Mutex::new(None),
     download_progress: AtomicU64::new(0),
   })
 }
@@ -104,6 +107,20 @@ impl App {
     }
   }
 
+  /// Client Tor aux circuits isolés : le nœud, le pool et GitHub ne partagent jamais un circuit,
+  /// donc un même relais de sortie ne peut pas relier ces activités entre elles.
+  fn tor_isolated(&self) -> Option<Tor> {
+    self.tor().map(|t| t.isolated_client())
+  }
+
+  fn tor_for_updates(&self) -> Option<Tor> {
+    let mut slot = self.tor_updates.lock().unwrap();
+    if slot.is_none() {
+      *slot = self.tor_isolated();
+    }
+    slot.clone()
+  }
+
   async fn daemon(&self) -> Result<Daemon, String> {
     self.node.lock().await.as_ref().map(|(_, d)| d.clone()).ok_or_else(|| t("aucun nœud connecté", "no node connected").to_string())
   }
@@ -114,7 +131,10 @@ impl App {
 fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
   let tmp = path.with_extension("tmp");
   let io = |e: std::io::Error| format!("{} {e}", t("écriture du coffre :", "writing the vault:"));
-  let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp).map_err(io)?;
+  // Fichier temporaire toujours neuf (O_EXCL) : jamais d'écriture à travers un lien symbolique ou
+  // dans un fichier préexistant aux permissions plus larges.
+  let _ = std::fs::remove_file(&tmp);
+  let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(io)?;
   f.write_all(bytes).map_err(io)?;
   f.sync_all().map_err(io)?;
   std::fs::rename(&tmp, path).map_err(io)
@@ -190,7 +210,7 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
       let url = s(req, "url")?;
       let ep = Endpoint::parse(url, 18081)?;
       ep.check_confidential()?;
-      let tor = app.tor();
+      let tor = app.tor_isolated();
       if !ep.is_local() && tor.is_none() {
         return Err(t("Tor n'est pas encore prêt", "Tor is not ready yet").into());
       }
@@ -213,7 +233,7 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
 
     // Mises à jour : lecture de l'API GitHub (JSON) et téléchargement, toujours via Tor.
     "http_get" => {
-      let tor = app.tor().ok_or(t("Tor n'est pas encore prêt", "Tor is not ready yet"))?;
+      let tor = app.tor_for_updates().ok_or(t("Tor n'est pas encore prêt", "Tor is not ready yet"))?;
       let mut body = Vec::new();
       let accept = req.get("accept").and_then(Value::as_str).unwrap_or("application/vnd.github+json");
       let progress = AtomicU64::new(0);
@@ -222,7 +242,7 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
     }
 
     "download" => {
-      let tor = app.tor().ok_or(t("Tor n'est pas encore prêt", "Tor is not ready yet"))?;
+      let tor = app.tor_for_updates().ok_or(t("Tor n'est pas encore prêt", "Tor is not ready yet"))?;
       let size = req.get("size").and_then(Value::as_u64).ok_or(t("taille manquante", "missing size"))?;
       app.download_progress.store(0, Ordering::Relaxed);
       let dest = PathBuf::from(s(req, "dest")?);
@@ -266,7 +286,7 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
     "wallet_open" => {
       let path = app.vault_path(parse_net(req)?)?;
       let blob = std::fs::read(&path).map_err(|_| t("aucun portefeuille pour ce réseau", "no wallet for this network").to_string())?;
-      let password = s(req, "password")?.to_owned();
+      let password = Zeroizing::new(s(req, "password")?.to_owned());
       // Argon2 prend ~100 ms et 64 Mio : hors du runtime d'E/S.
       let wallet = tokio::task::spawn_blocking(move || Wallet::open(&password, &blob))
         .await
@@ -287,7 +307,7 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
     "miner_start" => {
       let pool = Endpoint::parse(s(req, "pool")?, 3333)?;
       let profile = Profile::parse(s(req, "profile")?).ok_or(t("profil inconnu", "unknown profile"))?;
-      let tor = app.tor();
+      let tor = app.tor_isolated();
       if !pool.is_local() && tor.is_none() {
         return Err(t("Tor n'est pas encore prêt", "Tor is not ready yet").into());
       }
@@ -329,6 +349,27 @@ async fn handle(app: &'static App, cmd: &str, req: &Value) -> R {
     }),
 
     _ => handle_wallet(app, cmd, req).await,
+  }
+}
+
+/// Vérifie le mot de passe contre la clé du coffre ouvert, en mémoire : le fichier sur disque
+/// n'est pas relu, donc le remplacer par un autre coffre ne permet pas de passer ce contrôle.
+fn check_password(wallet: &Wallet, password: &str) -> Result<(), String> {
+  // Argon2 (~100 ms, 64 Mio) : on prévient le runtime que ce thread bloque.
+  match tokio::task::block_in_place(|| wallet.check_password(password)) {
+    Ok(true) => Ok(()),
+    Ok(false) => Err(metalxmr_core::Error::BadPassword.to_string()),
+    Err(e) => Err(e.to_string()),
+  }
+}
+
+/// Efface les chaînes d'un document JSON (mot de passe, phrase secrète) avant de le libérer.
+fn wipe(value: &mut Value) {
+  match value {
+    Value::String(s) => s.zeroize(),
+    Value::Array(items) => items.iter_mut().for_each(wipe),
+    Value::Object(map) => map.iter_mut().for_each(|(_, v)| wipe(v)),
+    _ => {}
   }
 }
 
@@ -375,22 +416,12 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
 
     "mnemonic" => {
       // Afficher la phrase secrète exige de retaper le mot de passe.
-      let blob = std::fs::read(&*path).map_err(|e| e.to_string())?;
-      let password = Zeroizing::new(s(req, "password")?.to_owned());
-      tokio::task::spawn_blocking(move || Wallet::open(&password, &blob))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+      check_password(wallet, s(req, "password")?)?;
       Ok(json!({ "mnemonic": wallet.mnemonic().as_str() }))
     }
 
     "change_password" => {
-      let blob = std::fs::read(&*path).map_err(|e| e.to_string())?;
-      let old = Zeroizing::new(s(req, "password")?.to_owned());
-      tokio::task::spawn_blocking(move || Wallet::open(&old, &blob))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())?;
+      check_password(wallet, s(req, "password")?)?;
       let new = s(req, "new_password")?;
       if new.chars().count() < 8 {
         return Err(t("mot de passe trop court (8 caractères minimum)", "password too short (8 characters minimum)").into());
@@ -417,7 +448,7 @@ async fn handle_wallet(app: &'static App, cmd: &str, req: &Value) -> R {
         wallet.prepare_send(&daemon, s(req, "dest")?, amount, priority).await.map_err(|e| e.to_string())?;
       let out = json!({
         "dest": prepared.dest, "amount": format_xmr(prepared.amount), "fee": format_xmr(prepared.fee),
-        "total": format_xmr(prepared.amount + prepared.fee),
+        "total": format_xmr(prepared.amount.saturating_add(prepared.fee)),
       });
       *app.prepared.lock().await = Some(prepared);
       Ok(out)
@@ -445,17 +476,26 @@ pub fn call(request: &str) -> String {
   let app = app();
   let response = match serde_json::from_str::<Value>(request) {
     Err(_) => Err(t("requête illisible", "unreadable request").to_string()),
-    Ok(req) => match req.get("cmd").and_then(Value::as_str) {
-      None => Err(t("commande manquante", "missing command").to_string()),
-      Some(cmd) => {
-        let cmd = cmd.to_owned();
-        app.rt.block_on(handle(app, &cmd, &req))
-      }
-    },
+    Ok(mut req) => {
+      let response = match req.get("cmd").and_then(Value::as_str) {
+        None => Err(t("commande manquante", "missing command").to_string()),
+        Some(cmd) => {
+          let cmd = cmd.to_owned();
+          app.rt.block_on(handle(app, &cmd, &req))
+        }
+      };
+      // La requête peut contenir le mot de passe ou la phrase secrète.
+      wipe(&mut req);
+      response
+    }
   };
-  match response {
+  let mut envelope = match response {
     Ok(data) => json!({ "ok": true, "data": data }),
     Err(error) => json!({ "ok": false, "error": error }),
-  }
-  .to_string()
+  };
+  let text = envelope.to_string();
+  // La réponse peut contenir la phrase secrète : seule la copie rendue à l'appelant subsiste
+  // (elle est effacée par `metalxmr_free`).
+  wipe(&mut envelope);
+  text
 }

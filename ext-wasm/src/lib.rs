@@ -256,9 +256,14 @@ async fn handle(cmd: &str, req: &Value) -> R {
 
     "mnemonic" => {
       // Afficher la phrase secrète exige de retaper le mot de passe.
-      let blob = B64.decode(s(req, "vault")?).map_err(|_| t("coffre illisible", "unreadable vault").to_string())?;
-      Wallet::open(s(req, "password")?, &blob).map_err(|e| e.to_string())?;
-      with_wallet(|w| Ok(json!({ "mnemonic": w.mnemonic().as_str() })))
+      // Vérifié contre la clé du coffre ouvert, en mémoire : un coffre fourni par l'appelant ne
+      // permet pas de contourner le contrôle.
+      let password = s(req, "password")?;
+      with_wallet(|w| match w.check_password(password) {
+        Ok(true) => Ok(json!({ "mnemonic": w.mnemonic().as_str() })),
+        Ok(false) => Err(metalxmr_core::Error::BadPassword.to_string()),
+        Err(e) => Err(e.to_string()),
+      })
     }
 
     "send_prepare" => {
@@ -280,7 +285,7 @@ async fn handle(cmd: &str, req: &Value) -> R {
       let p = res?;
       let out = json!({
         "dest": p.dest, "amount": format_xmr(p.amount), "fee": format_xmr(p.fee),
-        "total": format_xmr(p.amount + p.fee),
+        "total": format_xmr(p.amount.saturating_add(p.fee)),
       });
       STATE.with(|st| st.borrow_mut().prepared = Some(p));
       Ok(out)

@@ -102,8 +102,8 @@ async fn get_once(tor: &Tor, url: &str, accept: &str, limit: u64, sink: &mut Sin
       Sink::File(path) => Some(
         tokio::fs::OpenOptions::new()
           .write(true)
-          .create(true)
-          .truncate(true)
+          // Fichier toujours neuf (O_EXCL) : jamais d'écriture à travers un lien symbolique.
+          .create_new(true)
           .mode(0o600)
           .open(path)
           .await

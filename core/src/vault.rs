@@ -66,6 +66,15 @@ impl Sealer {
     Ok(Sealer { key: derive(password.as_bytes(), &salt, kdf)?, kdf, salt })
   }
 
+  /// Vérifie un mot de passe contre la clé en mémoire (même sel, mêmes paramètres), sans relire
+  /// le coffre sur disque : un fichier remplacé entre-temps ne peut pas fausser la vérification.
+  pub fn check_password(&self, password: &str) -> Result<bool> {
+    let candidate = derive(password.as_bytes(), &self.salt, self.kdf)?;
+    // Comparaison en temps constant.
+    let diff = candidate.iter().zip(self.key.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    Ok(diff == 0)
+  }
+
   pub fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(HEADER_LEN + plaintext.len() + 16);
     out.extend_from_slice(MAGIC);
@@ -147,6 +156,13 @@ mod tests {
     let (sealer, _) = Sealer::open("pw", &seal_with("pw", b"v1", FAST).unwrap()).unwrap();
     let blob = sealer.seal(b"v2").unwrap();
     assert_eq!(open("pw", &blob).unwrap().as_slice(), b"v2");
+  }
+
+  #[test]
+  fn checks_password_in_memory() {
+    let (sealer, _) = Sealer::open("pw", &seal_with("pw", b"v1", FAST).unwrap()).unwrap();
+    assert!(sealer.check_password("pw").unwrap());
+    assert!(!sealer.check_password("pw2").unwrap());
   }
 
   #[test]

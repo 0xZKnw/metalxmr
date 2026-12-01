@@ -196,6 +196,11 @@ impl Wallet {
     self.sealer.seal(&plain)
   }
 
+  /// Vrai si `password` est bien celui du coffre ouvert (vérifié en mémoire, ~100 ms d'Argon2).
+  pub fn check_password(&self, password: &str) -> Result<bool> {
+    self.sealer.check_password(password)
+  }
+
   pub fn change_password(&mut self, new_password: &str) -> Result<()> {
     self.sealer = Sealer::new(new_password)?;
     Ok(())
@@ -255,13 +260,14 @@ impl Wallet {
     let mut b = Balance { total: 0, unlocked: 0, pending_out: 0 };
     for o in &self.state.outputs {
       match &o.spent {
+        // Sommes saturantes : un nœud hostile ne peut pas faire reboucler le solde affiché.
         None => {
-          b.total += o.amount;
+          b.total = b.total.saturating_add(o.amount);
           if self.spendable(o) {
-            b.unlocked += o.amount;
+            b.unlocked = b.unlocked.saturating_add(o.amount);
           }
         }
-        Some(s) if s.height.is_none() => b.pending_out += o.amount,
+        Some(s) if s.height.is_none() => b.pending_out = b.pending_out.saturating_add(o.amount),
         Some(_) => {}
       }
     }
@@ -409,7 +415,7 @@ impl Wallet {
 
     let mut candidates: Vec<&Owned> =
       self.state.outputs.iter().filter(|o| self.spendable(o)).collect();
-    let available: u64 = candidates.iter().map(|o| o.amount).sum();
+    let available: u64 = candidates.iter().fold(0u64, |acc, o| acc.saturating_add(o.amount));
     if candidates.is_empty() {
       return Err(Error::NotEnoughFunds { available: 0, needed: amount.unwrap_or(1) });
     }
@@ -449,7 +455,7 @@ impl Wallet {
       // Ajoute des entrées jusqu'à couvrir le montant (ou toutes, pour un balayage).
       while inputs.len() < MAX_INPUTS && amount.map_or(true, |a| in_sum <= a) {
         let Some(o) = remaining.next() else { break };
-        in_sum += o.amount;
+        in_sum = in_sum.checked_add(o.amount).ok_or(Error::BadAmount)?;
         images.push(o.key_image.clone());
         inputs.push(
           OutputWithDecoys::new(&mut OsRng, rpc, RING_LEN, block_number, read_output(o)?)
@@ -487,7 +493,7 @@ impl Wallet {
           let Some(o) = remaining.next() else {
             return Err(Error::NotEnoughFunds { available, needed });
           };
-          in_sum += o.amount;
+          in_sum = in_sum.checked_add(o.amount).ok_or(Error::BadAmount)?;
           images.push(o.key_image.clone());
           inputs.push(
             OutputWithDecoys::new(&mut OsRng, rpc, RING_LEN, block_number, read_output(o)?)
@@ -538,12 +544,12 @@ impl Wallet {
     let mut by_tx: BTreeMap<&str, Acc> = BTreeMap::new();
     for o in &self.state.outputs {
       let a = by_tx.entry(&o.tx).or_default();
-      a.received += o.amount;
+      a.received = a.received.saturating_add(o.amount);
       a.height = Some(o.height);
       a.time = Some(o.time);
       if let Some(s) = &o.spent {
         let a = by_tx.entry(&s.tx).or_default();
-        a.spent += o.amount;
+        a.spent = a.spent.saturating_add(o.amount);
         if a.height.is_none() {
           a.height = s.height;
         }
