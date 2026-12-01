@@ -21,6 +21,8 @@ pub enum Error {
   BadMnemonic,
   #[error("{}", i18n::t("mot de passe incorrect ou coffre corrompu", "wrong password or corrupted vault"))]
   BadPassword,
+  #[error("{}", i18n::t("mot de passe trop faible : 10 caractères minimum, dont au moins 5 différents", "password too weak: at least 10 characters, 5 of them different"))]
+  WeakPassword,
   #[error("{} {}", i18n::t("coffre illisible :", "unreadable vault:"), .0)]
   BadVault(String),
   #[error("{}", i18n::t("adresse invalide pour ce réseau", "invalid address for this network"))]

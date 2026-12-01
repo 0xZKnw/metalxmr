@@ -175,9 +175,8 @@ async fn handle(cmd: &str, req: &Value) -> R {
     "wallet_create" | "wallet_restore" => {
       let net = parse_net(req)?;
       let password = s(req, "password")?;
-      if password.chars().count() < 8 {
-        return Err(t("mot de passe trop court (8 caractères minimum)", "password too short (8 characters minimum)").into());
-      }
+      // Avant tout appel réseau (le cœur revérifie de toute façon).
+      metalxmr_core::vault::check_new_password(password).map_err(|e| e.to_string())?;
       let wallet = if cmd == "wallet_create" {
         let height = daemon()?.latest_block_number().await.map_err(|e| e.to_string())? as u64;
         Wallet::create(net, password, height)
@@ -293,6 +292,13 @@ async fn handle(cmd: &str, req: &Value) -> R {
 
     "send_commit" => {
       let d = daemon()?;
+      // Signer exige de retaper le mot de passe, vérifié avant de consommer la préparation.
+      let password = s(req, "password")?;
+      with_wallet(|w| match w.check_password(password) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(metalxmr_core::Error::BadPassword.to_string()),
+        Err(e) => Err(e.to_string()),
+      })?;
       let p = STATE.with(|st| st.borrow_mut().prepared.take()).ok_or(t("aucune transaction préparée", "no prepared transaction"))?;
       let mut w = take_wallet()?;
       let res = w.commit_send(&d, p).await.map_err(|e| e.to_string());

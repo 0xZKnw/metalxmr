@@ -101,6 +101,11 @@ struct SendView: View {
   @State private var error: String?
   @State private var prepared: Prepared?
   @State private var sentTx: String?
+  /// Mot de passe retapé pour signer (quand Touch ID n'est pas utilisé).
+  @State private var sendPassword = ""
+  @State private var askPassword = false
+
+  private var signWithTouchID: Bool { model.touchIDReady && !askPassword }
 
   var body: some View {
     HStack(alignment: .top, spacing: 18) {
@@ -151,7 +156,7 @@ struct SendView: View {
         }
         Text("Frais de réseau").font(.system(size: 13)).foregroundStyle(Theme.secondary)
         Segments(selection: $priority, options: [("low", t("Lent", "Slow")), ("normal", "Normal"), ("high", t("Rapide", "Fast")), ("urgent", "Urgent")])
-        ErrorText(text: error)
+        if prepared == nil { ErrorText(text: error) }
         HStack {
           Spacer()
           Button(busy && prepared == nil ? t("Préparation…", "Preparing…") : t("Continuer", "Continue")) { Task { await prepare() } }
@@ -173,9 +178,23 @@ struct SendView: View {
         line(t("Frais de réseau", "Network fee"), "\(amt(p.fee)) XMR")
         Divider().overlay(Color.white.opacity(0.1))
         line(t("Total débité", "Total debited"), "\(amt(p.total)) XMR")
-        Button(busy ? t("Envoi…", "Sending…") : t("Confirmer l'envoi", "Confirm and send")) { Task { await commit() } }.buttonStyle(.pill).disabled(busy)
+        // Signer exige l'empreinte ou le mot de passe : un Mac laissé déverrouillé ne suffit pas.
+        if signWithTouchID {
+          Button { Task { await commit() } } label: {
+            Label(busy ? t("Envoi…", "Sending…") : t("Confirmer avec Touch ID", "Confirm with Touch ID"), systemImage: "touchid")
+          }
+          .buttonStyle(.pill).disabled(busy)
+          Button(t("Utiliser le mot de passe", "Use password")) { askPassword = true }
+            .buttonStyle(.plain).font(.system(size: 13)).foregroundStyle(Theme.secondary).disabled(busy)
+        } else {
+          SecureField(t("Mot de passe", "Password"), text: $sendPassword).field().onSubmit { Task { await commit() } }
+          Button(busy ? t("Envoi…", "Sending…") : t("Confirmer l'envoi", "Confirm and send")) { Task { await commit() } }
+            .buttonStyle(.pill).disabled(busy || sendPassword.isEmpty)
+        }
+        ErrorText(text: error)
         Button(t("Annuler", "Cancel")) {
           prepared = nil
+          sendPassword = ""; askPassword = false; error = nil
           Task { await model.cancelSend() }
         }
         .buttonStyle(.pillSecondary).disabled(busy)
@@ -206,15 +225,34 @@ struct SendView: View {
   }
 
   private func commit() async {
+    guard !busy else { return }
     busy = true
     defer { busy = false }
     do {
-      sentTx = try await model.commitSend()
+      let password: String
+      if signWithTouchID {
+        // nil : l'utilisateur a annulé la demande d'empreinte, rien n'est envoyé.
+        guard let fromTouchID = try await model.passwordFromTouchID(
+          reason: t("confirmer l'envoi de \(amt(prepared?.total ?? "")) XMR", "confirm sending \(amt(prepared?.total ?? "")) XMR"))
+        else { return }
+        password = fromTouchID
+      } else {
+        guard !sendPassword.isEmpty else { return }
+        password = sendPassword
+        sendPassword = ""
+      }
+      sentTx = try await model.commitSend(password: password)
       prepared = nil
-      dest = ""; amount = ""; error = nil
+      dest = ""; amount = ""; error = nil; askPassword = false
     } catch {
       self.error = error.localizedDescription
-      prepared = nil
+      // Mauvais mot de passe : la transaction préparée reste valable, on peut réessayer.
+      // Touch ID invalidé (empreintes modifiées) : on bascule sur le mot de passe.
+      if (error as? CoreError)?.code == "bad_password" || error is Biometrics.Failure {
+        askPassword = true
+      } else {
+        prepared = nil
+      }
     }
   }
 }
@@ -321,6 +359,8 @@ struct SettingsView: View {
             ErrorText(text: nodeError)
             Text(t("Le nœud ne voit jamais vos clés ni vos montants, et Tor lui cache votre adresse IP. Champ vide : nœuds publics par défaut. Les connexions en clair hors .onion sont refusées.", "The node never sees your keys or amounts, and Tor hides your IP address from it. Empty field: default public nodes. Cleartext connections outside .onion are refused."))
               .caption()
+            Text(t("Un nœud public ne peut pas dépenser vos fonds, mais il peut mentir : afficher un paiement reçu qui n'existe pas, ou affaiblir l'anonymat de vos envois. Pour des montants importants, utilisez votre propre nœud.", "A public node cannot spend your funds, but it can lie: show an incoming payment that does not exist, or weaken the anonymity of what you send. For large amounts, use your own node."))
+              .caption()
           }
         }
         Card {
@@ -345,7 +385,7 @@ struct SettingsView: View {
         Card {
           VStack(alignment: .leading, spacing: 12) {
             Text(t("Verrouillage automatique", "Auto-lock")).font(.system(size: 15, weight: .medium))
-            Segments(selection: $model.autoLockMinutes, options: [(1, "1 min"), (5, "5 min"), (15, "15 min"), (0, t("Jamais", "Never"))])
+            Segments(selection: $model.autoLockMinutes, options: [(1, "1 min"), (5, "5 min"), (15, "15 min"), (30, "30 min")])
             Text(t("Le portefeuille se verrouille aussi dès que l'écran se met en veille ou que la session est verrouillée. Les clés sont alors effacées de la mémoire.", "The wallet also locks as soon as the display sleeps or the session is locked. Keys are then wiped from memory."))
               .caption()
           }
@@ -386,8 +426,8 @@ struct SettingsView: View {
         "Will turn on the next time you unlock with your password.")
     }
     return t(
-      "Le mot de passe est chiffré par une clé du Secure Enclave que seule votre empreinte débloque. Ajouter ou retirer une empreinte désactive Touch ID jusqu'au prochain mot de passe.",
-      "Your password is encrypted with a Secure Enclave key that only your fingerprint unlocks. Adding or removing a fingerprint turns Touch ID off until you next enter your password.")
+      "Le mot de passe est chiffré par une clé du Secure Enclave que seule votre empreinte débloque. Ajouter ou retirer une empreinte désactive Touch ID jusqu'au prochain mot de passe. Ne posez le doigt que sur une demande que vous avez vous-même déclenchée dans MetalXMR : un autre programme peut afficher la même.",
+      "Your password is encrypted with a Secure Enclave key that only your fingerprint unlocks. Adding or removing a fingerprint turns Touch ID off until you next enter your password. Only touch the sensor for a request you triggered yourself in MetalXMR: another program can show the same one.")
   }
 
   private func useNode() async {

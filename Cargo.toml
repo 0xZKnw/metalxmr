@@ -6,5 +6,6 @@ members = ["core", "native", "ext-wasm"]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Pas de `panic = "abort"` : la frontière C rattrape les paniques (native/src/ffi.rs) pour
+# qu'une donnée hostile du réseau ne puisse pas fermer l'app.
 strip = true

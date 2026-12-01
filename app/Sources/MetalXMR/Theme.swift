@@ -236,15 +236,32 @@ func copyToClipboard(_ text: String) {
 
 /// Exclut la fenêtre des captures d'écran tant que la vue est affichée (phrase secrète).
 struct ScreenCaptureGuard: NSViewRepresentable {
-  func makeNSView(context: Context) -> NSView {
-    let view = NSView()
-    DispatchQueue.main.async { view.window?.sharingType = .none }
-    return view
+  /// La protection suit la vue : posée à l'instant où elle entre dans une fenêtre (jamais « un peu
+  /// plus tard », quand la fenêtre n'est peut-être pas encore connue), levée quand elle en sort.
+  final class GuardView: NSView {
+    /// Nombre de gardes actives par fenêtre : la protection ne tombe qu'avec la dernière.
+    private static var active: [ObjectIdentifier: Int] = [:]
+
+    override func viewDidMoveToWindow() {
+      super.viewDidMoveToWindow()
+      guard let window else { return }
+      Self.active[ObjectIdentifier(window), default: 0] += 1
+      window.sharingType = .none
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+      if let window, newWindow !== window {
+        let id = ObjectIdentifier(window)
+        let left = (Self.active[id] ?? 1) - 1
+        Self.active[id] = left > 0 ? left : nil
+        if left <= 0 { window.sharingType = .readOnly }
+      }
+      super.viewWillMove(toWindow: newWindow)
+    }
   }
-  func updateNSView(_ nsView: NSView, context: Context) {}
-  static func dismantleNSView(_ nsView: NSView, coordinator: ()) {
-    nsView.window?.sharingType = .readOnly
-  }
+
+  func makeNSView(context: Context) -> GuardView { GuardView() }
+  func updateNSView(_ nsView: GuardView, context: Context) {}
 }
 
 struct MnemonicGrid: View {

@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Security
 
 // Mises à jour automatiques, sur le modèle de MLXL3 Desktop :
 // - la source est l'API des releases GitHub du dépôt (aucun serveur à nous) ;
@@ -113,8 +114,31 @@ final class Updater: ObservableObject {
   nonisolated static let repository = "0xZKnw/metalxmr"
   nonisolated static let bundleID = "app.metalxmr.wallet"
   nonisolated static let executable = "MetalXMR"
-  /// Clé publique Ed25519 des releases (scripts/release-public-key.txt).
-  nonisolated static let publicKey = "FT9/JbTM7VYUSVtaGNI+JwVCJt5ynfgpf4OAZvP9vTQ="
+  /// Clés publiques Ed25519 des releases (scripts/release-public-key.txt). Une signature valide
+  /// sous l'une d'elles suffit : pour changer de clé, publier d'abord une version signée par
+  /// l'ancienne qui contient aussi la nouvelle, puis retirer l'ancienne dans la suivante.
+  nonisolated static let publicKeys = ["FT9/JbTM7VYUSVtaGNI+JwVCJt5ynfgpf4OAZvP9vTQ="]
+
+  /// Identifiant d'équipe Apple de l'app en cours d'exécution, nil pour une signature locale
+  /// (ad hoc). Quand il existe, une mise à jour doit porter le même : le bundle installé est
+  /// alors authentifié lui-même, pas seulement le DMG dont il sort.
+  nonisolated static let teamID: String? = {
+    var code: SecCode?
+    guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
+    var staticCode: SecStaticCode?
+    guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return nil }
+    var info: CFDictionary?
+    guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+      let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
+      team.count == 10, team.utf8.allSatisfy({ (48 ... 57).contains($0) || (65 ... 90).contains($0) })
+    else { return nil }
+    return team
+  }()
+
+  /// Exigence de signature passée à `codesign -R` pour une équipe donnée.
+  nonisolated static func teamRequirement(_ team: String) -> String {
+    "-R=anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""
+  }
 
   @Published private(set) var state: UpdateState = .idle
   @Published var channel: UpdateChannel {
@@ -365,11 +389,14 @@ final class Updater: ObservableObject {
     else { return false }
     let hash = try sha256(file)
     guard hash == release.asset.digest.dropFirst(7).lowercased() else { throw UpdateError.integrity }
-    guard
-      let keyData = Data(base64Encoded: publicKey),
-      let key = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData),
-      key.isValidSignature(signature, for: Data("MetalXMR update v1\n\(release.asset.name)\n\(hash)".utf8))
-    else { throw UpdateError.badSignature }
+    let message = Data("MetalXMR update v1\n\(release.asset.name)\n\(hash)".utf8)
+    let signed = publicKeys.contains { encoded in
+      guard let keyData = Data(base64Encoded: encoded),
+        let key = try? Curve25519.Signing.PublicKey(rawRepresentation: keyData)
+      else { return false }
+      return key.isValidSignature(signature, for: message)
+    }
+    guard signed else { throw UpdateError.badSignature }
     return true
   }
 
@@ -432,6 +459,7 @@ final class Updater: ObservableObject {
     try spawnDetached([
       "/bin/zsh", "-f", helper.path, String(ProcessInfo.processInfo.processIdentifier), source.path, currentApp.path,
       mount.path, logRoot.appendingPathComponent("updater.log").path, release.version, String(release.build),
+      teamID ?? "",
     ])
     detach = false
   }
@@ -440,6 +468,9 @@ final class Updater: ObservableObject {
     throws
   {
     _ = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", app.path])
+    if let teamID {
+      _ = try run("/usr/bin/codesign", ["--verify", "--deep", "--strict", teamRequirement(teamID), app.path])
+    }
     let data = try Data(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
     guard let info = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
       info["CFBundleIdentifier"] as? String == bundleID,
@@ -510,6 +541,7 @@ final class Updater: ObservableObject {
     log_path="$5"
     expected_version="$6"
     expected_build="$7"
+    expected_team="${8:-}"
     backup_app="${destination_app}.metalxmr-backup"
     staged_app="${destination_app}.metalxmr-stage-${$}"
     replacing=0
@@ -549,6 +581,9 @@ final class Updater: ObservableObject {
 
     /usr/bin/ditto "$source_app" "$staged_app" || exit 21
     /usr/bin/codesign --verify --deep --strict "$staged_app" || exit 24
+    if [[ -n "$expected_team" ]]; then
+        /usr/bin/codesign --verify --deep --strict -R="anchor apple generic and certificate leaf[subject.OU] = \"$expected_team\"" "$staged_app" || exit 24
+    fi
     /usr/bin/lipo "$staged_app/Contents/MacOS/MetalXMR" -verify_arch arm64 || exit 24
     [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$staged_app/Contents/Info.plist")" == "app.metalxmr.wallet" ]] || exit 24
     [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$staged_app/Contents/Info.plist")" == "$expected_version" ]] || exit 24
