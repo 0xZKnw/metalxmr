@@ -327,7 +327,7 @@ struct AgentsView: View {
       }
       .frame(maxWidth: 560)
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity)
   }
 
   private func point(_ icon: String, _ title: String, _ text: String) -> some View {

@@ -150,7 +150,7 @@ struct MainView: View {
         .padding(.horizontal, 30)
         .padding(.bottom, 30)
         .frame(maxWidth: 1080, alignment: .leading)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .center)
       }
       .scrollIndicators(.never)
       .id(model.french)

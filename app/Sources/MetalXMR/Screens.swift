@@ -422,7 +422,7 @@ struct MiningView: View {
       ErrorText(text: model.minerError)
 
       Segments(selection: $tab, options: [("stats", t("Activité", "Activity")), ("setup", t("Réglages", "Setup"))])
-        .frame(width: 300).frame(maxWidth: .infinity, alignment: .leading)
+        .frame(width: 300).frame(maxWidth: .infinity)
 
       if tab == "stats" {
         if model.usesP2Pool && model.p2pool.running { P2PoolCard() }
@@ -543,7 +543,7 @@ struct SettingsView: View {
   @State private var tab = "general"
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 18) {
+    VStack(spacing: 18) {
       Segments(selection: $tab, options: [
         ("general", t("Général", "General")), ("network", t("Réseau", "Network")),
         ("wallet", t("Portefeuille", "Wallet")), ("updates", t("Mises à jour", "Updates")),
@@ -633,6 +633,7 @@ struct SettingsView: View {
         }
       }
     }
+    .frame(maxWidth: .infinity)
     .onDisappear { words = [] }
   }
 
