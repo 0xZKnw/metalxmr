@@ -1,0 +1,172 @@
+import SwiftUI
+
+struct OnboardingView: View {
+  @EnvironmentObject var model: AppModel
+  enum Step { case choose, create, backup(String), restore }
+  @State private var step: Step = .choose
+  @State private var password = ""
+  @State private var confirm = ""
+  @State private var mnemonic = ""
+  @State private var height = ""
+  @State private var saved = false
+  @State private var busy = false
+  @State private var error: String?
+
+  var body: some View {
+    ScrollView {
+      VStack(spacing: 26) {
+        VStack(spacing: 16) {
+          Logo(size: 44)
+          Text(Brand.name).font(.system(size: 40, weight: .semibold))
+          Text(t("Votre portefeuille Monero, privé par défaut.", "Your Monero wallet, private by default.")).font(.system(size: 17)).foregroundStyle(Theme.secondary)
+        }
+        .padding(.top, 70)
+
+        Segments(
+          selection: Binding(get: { model.net }, set: { new in Task { await model.switchNet(new) } }),
+          options: [("stagenet", t("Stagenet (essai)", "Stagenet (test)")), ("mainnet", "Mainnet")]
+        )
+        .frame(width: 320)
+
+        switch step {
+        case .choose: choose
+        case .create: createForm
+        case .backup(let words): backup(words)
+        case .restore: restoreForm
+        }
+      }
+      .padding(.horizontal, 22).padding(.bottom, 30)
+      .frame(maxWidth: 480)
+      .frame(maxWidth: .infinity)
+    }
+    .scrollIndicators(.never)
+  }
+
+  private var choose: some View {
+    VStack(spacing: 12) {
+      Button(t("Créer un portefeuille", "Create a wallet")) { step = .create }.buttonStyle(.pill)
+      Button(t("Restaurer depuis 25 mots", "Restore from 25 words")) { step = .restore }.buttonStyle(.pillSecondary)
+      Text(model.net == "mainnet"
+        ? t("Mainnet : de vrais XMR. Commencez par un petit montant.", "Mainnet: real XMR. Start with a small amount.")
+        : t("Stagenet : un réseau d'essai dont les XMR n'ont aucune valeur, idéal pour découvrir l'app.", "Stagenet: a test network whose XMR have no value, ideal for trying the app."))
+        .caption().multilineTextAlignment(.center).padding(.top, 6)
+    }
+    .padding(.top, 20)
+  }
+
+  private var passwordValid: Bool { password.count >= 8 && password == confirm }
+
+  @ViewBuilder private var passwordFields: some View {
+    SecureField(t("Mot de passe (8 caractères minimum)", "Password (8 characters minimum)"), text: $password).field()
+    SecureField(t("Confirmer le mot de passe", "Confirm password"), text: $confirm).field()
+    Text(t("Il chiffre le portefeuille sur ce Mac. Il est impossible de le récupérer : seule la phrase de 25 mots restaure vos fonds.", "It encrypts the wallet on this Mac. It cannot be recovered: only the 25-word phrase restores your funds."))
+      .caption()
+  }
+
+  private var createForm: some View {
+    Card {
+      VStack(alignment: .leading, spacing: 14) {
+        Text(t("Nouveau portefeuille", "New wallet")).font(.system(size: 20, weight: .medium))
+        passwordFields
+        ErrorText(text: error)
+        Button(busy ? t("Création…", "Creating…") : t("Créer", "Create")) { Task { await create() } }.buttonStyle(.pill).disabled(!passwordValid || busy)
+        Button(t("Retour", "Back")) { step = .choose; error = nil }.buttonStyle(.pillSecondary)
+      }
+    }
+  }
+
+  private func backup(_ words: String) -> some View {
+    GlowCard {
+      VStack(alignment: .leading, spacing: 16) {
+        HStack(alignment: .top, spacing: 14) {
+          Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 19)).foregroundStyle(Theme.warn)
+          VStack(alignment: .leading, spacing: 5) {
+            Text(t("Notez votre phrase secrète", "Write down your secret phrase")).font(.system(size: 19, weight: .medium))
+            Text(t("Ces 25 mots sont votre argent. Écrivez-les sur papier, dans l'ordre. Ne les photographiez pas : quiconque les lit peut tout dépenser.", "These 25 words are your money. Write them on paper, in order. Don't photograph them: anyone who reads them can spend everything."))
+              .caption()
+          }
+        }
+        MnemonicGrid(words: words.split(separator: " ").map(String.init))
+        Toggle(isOn: $saved) { Text(t("J'ai noté les 25 mots sur papier", "I wrote the 25 words down on paper")).font(.system(size: 15)) }
+          .toggleStyle(.checkbox)
+        Button(t("Ouvrir le portefeuille", "Open the wallet")) { model.enter() }.buttonStyle(.pill).disabled(!saved)
+      }
+    }
+  }
+
+  private var restoreForm: some View {
+    Card {
+      VStack(alignment: .leading, spacing: 14) {
+        Text(t("Restaurer un portefeuille", "Restore a wallet")).font(.system(size: 20, weight: .medium))
+        TextField(t("Vos 25 mots, séparés par des espaces", "Your 25 words, separated by spaces"), text: $mnemonic, axis: .vertical)
+          .lineLimit(3 ... 5).font(.system(size: 14, design: .monospaced)).field()
+        TextField(t("Hauteur de bloc de création (optionnel)", "Creation block height (optional)"), text: $height).field()
+        Text(t("La hauteur évite de scanner toute la chaîne. Sans elle, la première synchronisation peut durer plusieurs heures.", "The height avoids scanning the whole chain. Without it, the first sync can take several hours."))
+          .caption()
+        passwordFields
+        ErrorText(text: error)
+        Button(busy ? t("Restauration…", "Restoring…") : t("Restaurer", "Restore")) { Task { await restore() } }
+          .buttonStyle(.pill)
+          .disabled(!passwordValid || busy || mnemonic.split(whereSeparator: \.isWhitespace).count != 25)
+        Button(t("Retour", "Back")) { step = .choose; error = nil }.buttonStyle(.pillSecondary)
+      }
+    }
+  }
+
+  private func create() async {
+    busy = true
+    defer { busy = false }
+    do {
+      let words = try await model.create(password: password)
+      password = ""; confirm = ""; error = nil
+      step = .backup(words)
+    } catch { self.error = error.localizedDescription }
+  }
+
+  private func restore() async {
+    busy = true
+    defer { busy = false }
+    do {
+      try await model.restore(mnemonic: mnemonic, password: password, height: Int(height) ?? 0)
+      mnemonic = ""; password = ""; confirm = ""
+    } catch { self.error = error.localizedDescription }
+  }
+}
+
+struct UnlockView: View {
+  @EnvironmentObject var model: AppModel
+  @State private var password = ""
+  @State private var busy = false
+  @State private var error: String?
+  @FocusState private var focused: Bool
+
+  var body: some View {
+    VStack(spacing: 18) {
+      Logo(size: 44)
+      Text(t("Bon retour", "Welcome back")).font(.system(size: 32, weight: .semibold)).padding(.top, 6)
+      Text(model.net == "mainnet" ? "Wallet" : "Wallet · stagenet").font(.system(size: 17)).foregroundStyle(Theme.secondary)
+      SecureField(t("Mot de passe", "Password"), text: $password)
+        .field()
+        .focused($focused)
+        .onSubmit { Task { await unlock() } }
+        .padding(.top, 14)
+      ErrorText(text: error)
+      Button(busy ? t("Déverrouillage…", "Unlocking…") : t("Déverrouiller", "Unlock")) { Task { await unlock() } }
+        .buttonStyle(.pill).disabled(password.isEmpty || busy)
+    }
+    .frame(maxWidth: 340)
+    .padding(30)
+    .onAppear { focused = true }
+  }
+
+  private func unlock() async {
+    guard !password.isEmpty, !busy else { return }
+    busy = true
+    defer { busy = false }
+    do {
+      try await model.unlock(password: password)
+      error = nil
+    } catch { self.error = error.localizedDescription }
+    password = ""
+  }
+}

@@ -1,0 +1,195 @@
+import SwiftUI
+
+@main
+struct MetalXMRApp: App {
+  @StateObject private var model = AppModel()
+
+  var body: some Scene {
+    WindowGroup(Brand.name) {
+      RootView()
+        .environmentObject(model)
+        .frame(minWidth: 940, minHeight: 620)
+        .preferredColorScheme(.dark)
+        .tint(.white)
+        .task { await model.start() }
+    }
+    .windowStyle(.hiddenTitleBar)
+    .defaultSize(width: 1160, height: 760)
+    .commands {
+      CommandGroup(after: .appInfo) {
+        Button(t("Verrouiller", "Lock")) { Task { await model.lock() } }
+          .keyboardShortcut("l", modifiers: .command)
+          .disabled(model.phase != .ready)
+      }
+      CommandGroup(replacing: .newItem) {}
+    }
+  }
+}
+
+struct RootView: View {
+  @EnvironmentObject var model: AppModel
+
+  var body: some View {
+    ZStack {
+      GlowBackground()
+      switch model.phase {
+      case .starting(let message):
+        VStack(spacing: 22) {
+          Logo(size: 44)
+          ProgressView().controlSize(.small)
+          Text(message).font(.system(size: 15)).foregroundStyle(Theme.secondary)
+        }
+      case .failed(let message):
+        VStack(spacing: 16) {
+          Image(systemName: "exclamationmark.triangle.fill").font(.system(size: 34)).foregroundStyle(Theme.warn)
+          Text(t("Connexion impossible", "Cannot connect")).font(.system(size: 24, weight: .semibold))
+          Text(message).font(.system(size: 15)).foregroundStyle(Theme.secondary).multilineTextAlignment(.center)
+          Button(t("Réessayer", "Try again")) { Task { await model.start() } }.buttonStyle(.pill).padding(.top, 8)
+        }
+        .frame(maxWidth: 360)
+        .padding(30)
+      case .onboarding: OnboardingView()
+      case .locked: UnlockView()
+      case .ready: MainView()
+      }
+    }
+    .foregroundStyle(.white)
+  }
+}
+
+/// Nom affiché de l'application (un seul endroit à changer).
+enum Brand {
+  static let name = "MetalXMR"
+}
+
+enum Screen: String, CaseIterable, Identifiable {
+  case home, receive, send, mining, settings
+  var id: String { rawValue }
+  var title: String {
+    switch self {
+    case .home: t("Aperçu", "Overview")
+    case .receive: t("Recevoir", "Receive")
+    case .send: t("Envoyer", "Send")
+    case .mining: t("Minage", "Mining")
+    case .settings: t("Réglages", "Settings")
+    }
+  }
+  var icon: String {
+    switch self {
+    case .home: "square.grid.2x2"
+    case .receive: "arrow.down"
+    case .send: "arrow.up"
+    case .mining: "cpu"
+    case .settings: "gearshape"
+    }
+  }
+  var shortcut: KeyEquivalent {
+    switch self {
+    case .home: "1"
+    case .receive: "2"
+    case .send: "3"
+    case .mining: "4"
+    case .settings: "5"
+    }
+  }
+}
+
+/// Fenêtre principale : barre latérale + contenu.
+struct MainView: View {
+  @EnvironmentObject var model: AppModel
+  @State private var screen: Screen = .home
+
+  var body: some View {
+    HStack(spacing: 0) {
+      Sidebar(screen: $screen)
+      ScrollView {
+        VStack(alignment: .leading, spacing: 20) {
+          Text(screen.title).font(.system(size: 26, weight: .semibold)).padding(.top, 30)
+          switch screen {
+          case .home: HomeView(screen: $screen)
+          case .receive: ReceiveView()
+          case .send: SendView()
+          case .mining: MiningView()
+          case .settings: SettingsView()
+          }
+        }
+        .padding(.horizontal, 30)
+        .padding(.bottom, 30)
+        .frame(maxWidth: 1080, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .leading)
+      }
+      .scrollIndicators(.never)
+      .id(model.french)
+    }
+  }
+}
+
+struct Sidebar: View {
+  @EnvironmentObject var model: AppModel
+  @Binding var screen: Screen
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 10) {
+        Logo(size: 20)
+        Text(Brand.name).font(.system(size: 17, weight: .semibold))
+      }
+      .padding(.horizontal, 12).padding(.top, 44).padding(.bottom, 22)
+
+      ForEach(Screen.allCases) { item in
+        Button { screen = item } label: {
+          HStack(spacing: 12) {
+            Image(systemName: item.icon).font(.system(size: 14, weight: .medium)).frame(width: 20)
+            Text(item.title).font(.system(size: 14, weight: .medium))
+            Spacer()
+            if item == .mining, model.miner.running {
+              Circle().fill(Theme.good).frame(width: 7, height: 7)
+            }
+          }
+          .padding(.vertical, 9).padding(.horizontal, 12)
+          .foregroundStyle(screen == item ? Color.white : Theme.secondary)
+          .background(screen == item ? Color.white.opacity(0.10) : .clear, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut(item.shortcut, modifiers: .command)
+        .help("\(item.title) (⌘\(String(item.shortcut.character)))")
+      }
+
+      Spacer()
+
+      VStack(alignment: .leading, spacing: 9) {
+        statusLine(icon: "shield.lefthalf.filled", text: t("Tor actif", "Tor active"), tint: Theme.good)
+        if let error = model.syncError {
+          statusLine(icon: "exclamationmark.triangle.fill", text: t("Nœud injoignable", "Node unreachable"), tint: Theme.warn).help(error)
+        } else if model.nodeHeight - model.wallet.scannedHeight > 2 {
+          statusLine(icon: "arrow.triangle.2.circlepath", text: t("Synchronisation…", "Syncing…"), tint: Theme.secondary)
+        } else {
+          statusLine(icon: "checkmark.circle", text: t("Bloc \(model.nodeHeight)", "Block \(model.nodeHeight)"), tint: Theme.secondary)
+        }
+        if model.net != "mainnet" {
+          statusLine(icon: "flask", text: t("Stagenet (essai)", "Stagenet (test)"), tint: Theme.warn)
+            .help(t("Réseau d'essai : ces XMR n'ont aucune valeur", "Test network: these XMR have no value"))
+        }
+      }
+      .padding(.horizontal, 12).padding(.bottom, 12)
+
+      Button { Task { await model.lock() } } label: {
+        Label(t("Verrouiller", "Lock"), systemImage: "lock").frame(maxWidth: .infinity)
+      }
+      .buttonStyle(PillButtonStyle(primary: false, compact: true, stretch: true))
+      .help(t("Verrouiller (⌘L)", "Lock (⌘L)"))
+    }
+    .padding(12)
+    .frame(width: 216)
+    .background(Color.black.opacity(0.28))
+    .overlay(alignment: .trailing) { Rectangle().fill(Color.white.opacity(0.05)).frame(width: 1) }
+  }
+
+  private func statusLine(icon: String, text: String, tint: Color) -> some View {
+    HStack(spacing: 8) {
+      Image(systemName: icon).font(.system(size: 11)).foregroundStyle(tint).frame(width: 16)
+      Text(text).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+    }
+  }
+}

@@ -1,0 +1,385 @@
+import CoreImage.CIFilterBuiltins
+import SwiftUI
+
+// MARK: Recevoir
+
+struct ReceiveView: View {
+  @EnvironmentObject var model: AppModel
+  @State private var selected = 0
+  @State private var copied = false
+
+  private var current: String {
+    model.addresses.first { $0.index == selected }?.address ?? model.wallet.address
+  }
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 18) {
+      GlowCard {
+        VStack(spacing: 16) {
+          if let image = qr(current) {
+            Image(nsImage: image).interpolation(.none).resizable().frame(width: 220, height: 220)
+              .padding(14).background(.white, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+          }
+          Text(selected == 0 ? t("Adresse principale", "Primary address") : t("Sous-adresse n° \(selected)", "Subaddress #\(selected)"))
+            .font(.system(size: 15, weight: .medium))
+          Text(current)
+            .font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondary)
+            .multilineTextAlignment(.center).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+          Button(copied ? t("Adresse copiée", "Address copied") : t("Copier l'adresse", "Copy address")) {
+            copyToClipboard(current)
+            copied = true
+            Task { try? await Task.sleep(for: .seconds(2)); copied = false }
+          }
+          .buttonStyle(.pill)
+        }
+        .frame(maxWidth: .infinity)
+      }
+      .frame(width: 360)
+
+      VStack(alignment: .leading, spacing: 14) {
+        Card(padding: 8) {
+          VStack(alignment: .leading, spacing: 0) {
+            HStack {
+              Text(t("Vos adresses", "Your addresses")).font(.system(size: 15, weight: .medium))
+              Spacer()
+              Button {
+                Task {
+                  await model.newSubaddress()
+                  selected = model.addresses.last?.index ?? 0
+                }
+              } label: { Label(t("Nouvelle", "New"), systemImage: "plus") }
+              .buttonStyle(.pillSmall)
+            }
+            .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 6)
+            ForEach(model.addresses, id: \.index) { item in
+              Button { selected = item.index } label: {
+                HStack(spacing: 12) {
+                  Image(systemName: selected == item.index ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected == item.index ? Color.white : Theme.tertiary)
+                  Text(item.index == 0 ? t("Principale", "Primary") : t("n° \(item.index)", "#\(item.index)")).font(.system(size: 14, weight: .medium))
+                    .frame(width: 84, alignment: .leading)
+                  Text(item.address).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                  Spacer(minLength: 0)
+                }
+                .padding(.vertical, 10).padding(.horizontal, 12)
+                .background(selected == item.index ? Color.white.opacity(0.06) : .clear, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+            }
+          }
+        }
+        Text(t("Donnez une sous-adresse différente à chaque payeur : ils ne peuvent ni les relier entre elles, ni remonter à votre adresse principale.", "Give each payer a different subaddress: they can neither link them together nor trace them back to your primary address."))
+          .caption().padding(.horizontal, 8)
+      }
+    }
+  }
+
+  private func qr(_ text: String) -> NSImage? {
+    guard !text.isEmpty else { return nil }
+    let filter = CIFilter.qrCodeGenerator()
+    filter.message = Data("monero:\(text)".utf8)
+    filter.correctionLevel = "M"
+    guard let output = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else { return nil }
+    let rep = NSCIImageRep(ciImage: output)
+    let image = NSImage(size: rep.size)
+    image.addRepresentation(rep)
+    return image
+  }
+}
+
+// MARK: Envoyer
+
+struct SendView: View {
+  @EnvironmentObject var model: AppModel
+  @State private var dest = ""
+  @State private var amount = ""
+  @State private var priority = "normal"
+  @State private var busy = false
+  @State private var error: String?
+  @State private var prepared: Prepared?
+  @State private var sentTx: String?
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 18) {
+      form
+      VStack(alignment: .leading, spacing: 14) {
+        if let prepared {
+          confirmation(prepared)
+        } else if let sentTx {
+          Card {
+            VStack(alignment: .leading, spacing: 8) {
+              Label(t("Transaction diffusée", "Transaction broadcast"), systemImage: "checkmark.circle.fill")
+                .font(.system(size: 15, weight: .medium)).foregroundStyle(Theme.good)
+              Text(sentTx).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondary)
+                .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+              Text(t("Elle apparaîtra dans l'activité, puis se confirmera en 20 minutes environ.", "It will show up in your activity, then confirm in about 20 minutes.")).caption()
+            }
+          }
+        } else {
+          Card {
+            VStack(alignment: .leading, spacing: 10) {
+              Text(t("Récapitulatif", "Summary")).font(.system(size: 15, weight: .medium))
+              Text(t("Renseignez le destinataire et le montant, puis « Continuer » : les frais exacts s'affichent ici avant toute signature.", "Enter the recipient and the amount, then “Continue”: the exact fee is shown here before anything is signed."))
+                .caption()
+            }
+          }
+        }
+        Text(t("Une transaction Monero est irréversible. Vérifiez l'adresse caractère par caractère : un logiciel malveillant peut remplacer une adresse copiée.", "Monero transactions cannot be reversed. Check the address character by character: malware can swap a copied address."))
+          .caption().padding(.horizontal, 8)
+      }
+      .frame(width: 340)
+    }
+  }
+
+  private var form: some View {
+    Card {
+      VStack(alignment: .leading, spacing: 14) {
+        Text("Destinataire").font(.system(size: 13)).foregroundStyle(Theme.secondary)
+        TextField(t("Adresse Monero", "Monero address"), text: $dest, axis: .vertical)
+          .lineLimit(2 ... 4).font(.system(size: 13, design: .monospaced)).field()
+        HStack {
+          Text(t("Montant", "Amount")).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+          Spacer()
+          Text(t("Disponible : \(amt(model.wallet.unlocked)) XMR", "Available: \(amt(model.wallet.unlocked)) XMR")).font(.system(size: 12)).foregroundStyle(Theme.tertiary)
+        }
+        HStack(spacing: 10) {
+          TextField(t("0,0", "0.0"), text: $amount).field()
+          Button(t("Tout", "All")) { amount = "tout" }.buttonStyle(.pillSmall)
+        }
+        Text("Frais de réseau").font(.system(size: 13)).foregroundStyle(Theme.secondary)
+        Segments(selection: $priority, options: [("low", t("Lent", "Slow")), ("normal", "Normal"), ("high", t("Rapide", "Fast")), ("urgent", "Urgent")])
+        ErrorText(text: error)
+        HStack {
+          Spacer()
+          Button(busy && prepared == nil ? t("Préparation…", "Preparing…") : t("Continuer", "Continue")) { Task { await prepare() } }
+            .buttonStyle(.pillSmallPrimary)
+            .keyboardShortcut(.defaultAction)
+            .disabled(busy || prepared != nil || dest.isEmpty || amount.isEmpty)
+        }
+      }
+      .disabled(prepared != nil)
+    }
+  }
+
+  private func confirmation(_ p: Prepared) -> some View {
+    GlowCard {
+      VStack(alignment: .leading, spacing: 14) {
+        Text(t("Vous envoyez", "You are sending")).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+        AmountText(amount: p.amount, size: 34)
+        line(t("Destinataire", "Recipient"), p.dest, mono: true)
+        line(t("Frais de réseau", "Network fee"), "\(amt(p.fee)) XMR")
+        Divider().overlay(Color.white.opacity(0.1))
+        line(t("Total débité", "Total debited"), "\(amt(p.total)) XMR")
+        Button(busy ? t("Envoi…", "Sending…") : t("Confirmer l'envoi", "Confirm and send")) { Task { await commit() } }.buttonStyle(.pill).disabled(busy)
+        Button(t("Annuler", "Cancel")) {
+          prepared = nil
+          Task { await model.cancelSend() }
+        }
+        .buttonStyle(.pillSecondary).disabled(busy)
+      }
+    }
+  }
+
+  private func line(_ label: String, _ value: String, mono: Bool = false) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+      Text(label).font(.system(size: 13)).foregroundStyle(Theme.secondary)
+      Text(value).font(mono ? .system(size: 13, design: .monospaced) : .system(size: 16, weight: .medium))
+        .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+  }
+
+  private func prepare() async {
+    busy = true
+    defer { busy = false }
+    sentTx = nil
+    // Accepte la virgule française ; « tout » vide le solde disponible.
+    let cleaned = amount.trimmingCharacters(in: .whitespaces).lowercased().replacingOccurrences(of: ",", with: ".")
+    let value = (cleaned == "tout" || cleaned == "all") ? "all" : cleaned
+    do {
+      prepared = try await model.prepareSend(
+        dest: dest.trimmingCharacters(in: .whitespacesAndNewlines), amount: value, priority: priority)
+      error = nil
+    } catch { self.error = error.localizedDescription }
+  }
+
+  private func commit() async {
+    busy = true
+    defer { busy = false }
+    do {
+      sentTx = try await model.commitSend()
+      prepared = nil
+      dest = ""; amount = ""; error = nil
+    } catch {
+      self.error = error.localizedDescription
+      prepared = nil
+    }
+  }
+}
+
+// MARK: Minage
+
+struct MiningView: View {
+  @EnvironmentObject var model: AppModel
+
+  var body: some View {
+    VStack(spacing: 18) {
+      GlowCard {
+        HStack(alignment: .center, spacing: 24) {
+          VStack(alignment: .leading, spacing: 6) {
+            Text(statusLine).font(.system(size: 14)).foregroundStyle(Theme.secondary)
+            AmountText(amount: model.miner.running ? String(Int(model.miner.hashrate10)) : "0", unit: "H/s", size: 54)
+          }
+          Spacer()
+          if model.miner.running {
+            stat(t("Moyenne 60 s", "60 s average"), "\(Int(model.miner.hashrate60)) H/s")
+            stat("Threads", "\(model.miner.threads)")
+            stat(t("Parts", "Shares"), "\(model.miner.accepted)")
+            stat(t("Refusées", "Rejected"), "\(model.miner.rejected)")
+          }
+          Button(model.miner.running ? t("Arrêter", "Stop") : t("Démarrer le minage", "Start mining")) {
+            Task { model.miner.running ? await model.stopMiner() : await model.startMiner() }
+          }
+          .buttonStyle(PillButtonStyle(primary: !model.miner.running, compact: true))
+        }
+        .padding(6)
+      }
+      ErrorText(text: model.minerError)
+
+      HStack(alignment: .top, spacing: 18) {
+        Card {
+          VStack(alignment: .leading, spacing: 14) {
+            Text(t("Puissance", "Power")).font(.system(size: 15, weight: .medium))
+            Segments(
+              selection: $model.profile, options: [("eco", t("Éco", "Eco")), ("balanced", t("Équilibré", "Balanced")), ("max", "Maximum")],
+              disabled: model.miner.running)
+            Text(profileHelp).caption()
+            Divider().overlay(Color.white.opacity(0.08))
+            Toggle(isOn: $model.pauseOnBattery) {
+              Text(t("Suspendre sur batterie", "Pause on battery")).font(.system(size: 14))
+            }
+            .toggleStyle(.switch).tint(Theme.good)
+            Text(t("Le minage se suspend aussi de lui-même si le Mac surchauffe.", "Mining also pauses by itself if the Mac overheats.")).caption()
+          }
+        }
+        Card {
+          VStack(alignment: .leading, spacing: 12) {
+            Text("Pool").font(.system(size: 15, weight: .medium))
+            TextField(t("hôte:port", "host:port"), text: $model.pool).field().disabled(model.miner.running)
+            Text(t("Par défaut : P2Pool sur ce Mac (127.0.0.1:3333), pool décentralisé sans frais ni tiers de confiance. Un pool distant est joint via Tor et doit être en .onion ou tls://.", "Default: P2Pool on this Mac (127.0.0.1:3333), a decentralized pool with no fees and no trusted third party. A remote pool is reached through Tor and must be .onion or tls://."))
+              .caption()
+            Text(t("\(model.cores.p) cœurs performants · \(model.cores.e) efficaces · \(model.cpuInfo)", "\(model.cores.p) performance cores · \(model.cores.e) efficiency · \(model.cpuInfo)"))
+              .font(.system(size: 12)).foregroundStyle(Theme.tertiary)
+          }
+        }
+      }
+    }
+  }
+
+  private var statusLine: String { model.minerStatusText }
+
+  private var profileHelp: String {
+    switch model.profile {
+    case "eco": t("\(model.cores.e) cœurs efficaces en tâche de fond. Silencieux, le Mac reste fluide. Environ 600 H/s sur un M5.", "\(model.cores.e) efficiency cores in the background. Quiet, the Mac stays smooth. About 600 H/s on an M5.")
+    case "max": t("Les \(model.cores.p + model.cores.e) cœurs à fond : environ 4 100 H/s sur un M5, avec de la chauffe.", "All \(model.cores.p + model.cores.e) cores flat out: about 4,100 H/s on an M5, with some heat.")
+    default: t("\(model.cores.p) cœurs performants : le meilleur compromis, environ 2 400 H/s sur un M5.", "\(model.cores.p) performance cores: the best trade-off, about 2,400 H/s on an M5.")
+    }
+  }
+
+  private func stat(_ label: String, _ value: String) -> some View {
+    VStack(alignment: .leading, spacing: 4) {
+      Text(label).font(.system(size: 12)).foregroundStyle(Theme.secondary)
+      Text(value).font(.system(size: 16, weight: .medium)).monospacedDigit()
+    }
+  }
+}
+
+// MARK: Réglages
+
+struct SettingsView: View {
+  @EnvironmentObject var model: AppModel
+  @State private var node = ""
+  @State private var nodeError: String?
+  @State private var nodeBusy = false
+  @State private var password = ""
+  @State private var words: [String] = []
+  @State private var seedError: String?
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 18) {
+      VStack(spacing: 18) {
+        Card {
+          VStack(alignment: .leading, spacing: 12) {
+            Text(t("Nœud Monero", "Monero node")).font(.system(size: 15, weight: .medium))
+            Text(model.nodeURL).font(.system(size: 12, design: .monospaced)).foregroundStyle(Theme.secondary).textSelection(.enabled)
+            HStack(spacing: 10) {
+              TextField(t("http://….onion:18081 ou https://…", "http://….onion:18081 or https://…"), text: $node).field()
+              Button(nodeBusy ? "…" : t("Utiliser", "Use")) { Task { await useNode() } }.buttonStyle(.pillSmall).disabled(nodeBusy)
+            }
+            ErrorText(text: nodeError)
+            Text(t("Le nœud ne voit jamais vos clés ni vos montants, et Tor lui cache votre adresse IP. Champ vide : nœuds publics par défaut. Les connexions en clair hors .onion sont refusées.", "The node never sees your keys or amounts, and Tor hides your IP address from it. Empty field: default public nodes. Cleartext connections outside .onion are refused."))
+              .caption()
+          }
+        }
+        Card {
+          VStack(alignment: .leading, spacing: 12) {
+            Text(t("Langue", "Language")).font(.system(size: 15, weight: .medium))
+            Segments(
+              selection: $model.language,
+              options: [("system", t("Système", "System")), ("fr", "Français"), ("en", "English")])
+          }
+        }
+        Card {
+          VStack(alignment: .leading, spacing: 12) {
+            Text(t("Verrouillage automatique", "Auto-lock")).font(.system(size: 15, weight: .medium))
+            Segments(selection: $model.autoLockMinutes, options: [(1, "1 min"), (5, "5 min"), (15, "15 min"), (0, t("Jamais", "Never"))])
+            Text(t("Le portefeuille se verrouille aussi dès que l'écran se met en veille ou que la session est verrouillée. Les clés sont alors effacées de la mémoire.", "The wallet also locks as soon as the display sleeps or the session is locked. Keys are then wiped from memory."))
+              .caption()
+          }
+        }
+      }
+      Card {
+        VStack(alignment: .leading, spacing: 12) {
+          Text(t("Phrase secrète", "Secret phrase")).font(.system(size: 15, weight: .medium))
+          if words.isEmpty {
+            SecureField(t("Mot de passe", "Password"), text: $password).field().onSubmit { Task { await reveal() } }
+            ErrorText(text: seedError)
+            Button(t("Afficher les 25 mots", "Show the 25 words")) { Task { await reveal() } }.buttonStyle(.pillSmall).disabled(password.isEmpty)
+          } else {
+            MnemonicGrid(words: words)
+            Button(t("Masquer", "Hide")) { words = [] }.buttonStyle(.pillSmall)
+          }
+          Text(t("À n'afficher que dans un lieu privé. La fenêtre est exclue des captures d'écran tant que les mots sont visibles.", "Only show it somewhere private. The window is excluded from screenshots while the words are visible."))
+            .caption()
+        }
+      }
+    }
+    .onAppear { node = model.customNode }
+    .onDisappear { words = [] }
+  }
+
+  private func useNode() async {
+    nodeBusy = true
+    defer { nodeBusy = false }
+    let previous = model.customNode
+    model.customNode = node.trimmingCharacters(in: .whitespacesAndNewlines)
+    do {
+      try await model.connectNode()
+      nodeError = nil
+    } catch {
+      nodeError = error.localizedDescription
+      model.customNode = previous
+    }
+  }
+
+  private func reveal() async {
+    guard !password.isEmpty else { return }
+    do {
+      words = try await model.revealMnemonic(password: password).split(separator: " ").map(String.init)
+      seedError = nil
+    } catch { seedError = error.localizedDescription }
+    password = ""
+  }
+}

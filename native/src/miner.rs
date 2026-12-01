@@ -1,0 +1,649 @@
+//! Mineur RandomX : threads de hachage, client Stratum (P2Pool ou pool), statistiques.
+
+use metalxmr_core::i18n::t;
+use std::{
+  collections::VecDeque,
+  sync::{
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Condvar, Mutex,
+  },
+  thread::JoinHandle,
+  time::{Duration, Instant},
+};
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use tokio::{
+  io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+  sync::mpsc,
+};
+
+use crate::{
+  net::{self, Endpoint, Tor},
+  randomx::{Dataset, Vm},
+};
+
+/// Position du nonce (4 octets) dans le blob de hachage Monero.
+const NONCE_OFFSET: usize = 39;
+
+/// Profil d'utilisation du processeur.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Profile {
+  /// Cœurs efficaces uniquement, en priorité de fond : silencieux, la machine reste fluide.
+  Eco,
+  /// Cœurs performants : le meilleur rapport hashrate / chaleur.
+  Balanced,
+  /// Tous les cœurs.
+  Max,
+}
+
+impl Profile {
+  pub fn parse(s: &str) -> Option<Self> {
+    match s {
+      "eco" => Some(Profile::Eco),
+      "balanced" => Some(Profile::Balanced),
+      "max" => Some(Profile::Max),
+      _ => None,
+    }
+  }
+}
+
+/// Nombre de cœurs performants et efficaces (Apple Silicon).
+pub fn cores() -> (usize, usize) {
+  fn sysctl(name: &str) -> Option<usize> {
+    let name = std::ffi::CString::new(name).ok()?;
+    let mut value: i32 = 0;
+    let mut len = std::mem::size_of::<i32>();
+    let rc = unsafe {
+      libc::sysctlbyname(name.as_ptr(), (&mut value as *mut i32).cast(), &mut len, std::ptr::null_mut(), 0)
+    };
+    (rc == 0 && value > 0).then_some(value as usize)
+  }
+  let total = std::thread::available_parallelism().map_or(4, |n| n.get());
+  match (sysctl("hw.perflevel0.physicalcpu"), sysctl("hw.perflevel1.physicalcpu")) {
+    (Some(p), Some(e)) => (p, e),
+    _ => (total, 0),
+  }
+}
+
+/// Classe de priorité d'un thread de minage.
+///
+/// macOS ne permet pas d'épingler un thread sur un cœur : la classe de QoS est le seul levier.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Qos {
+  /// Ordonnancé en priorité sur les cœurs performants.
+  High,
+  /// Priorité réduite : cède la place au travail interactif.
+  Utility,
+  /// Confiné aux cœurs efficaces, à fréquence réduite.
+  Background,
+}
+
+fn set_qos(qos: Qos) {
+  let class = match qos {
+    Qos::High => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+    Qos::Utility => libc::qos_class_t::QOS_CLASS_UTILITY,
+    Qos::Background => libc::qos_class_t::QOS_CLASS_BACKGROUND,
+  };
+  unsafe { libc::pthread_set_qos_class_self_np(class, 0) };
+}
+
+/// Répartition des threads d'un profil, calibrée par mesure (`examples/bench.rs`, Apple M5) :
+/// tous les threads en haute priorité donnent le meilleur débit total ; la priorité de fond
+/// confine aux cœurs efficaces à fréquence réduite (silencieux, machine fluide).
+pub fn plan(profile: Profile) -> Vec<(usize, Qos)> {
+  let (p, e) = cores();
+  match profile {
+    Profile::Eco => vec![(e.max(1), Qos::Background)],
+    Profile::Balanced => vec![(p, Qos::High)],
+    Profile::Max => vec![(p + e, Qos::High)],
+  }
+}
+
+#[derive(Clone)]
+struct Job {
+  id: String,
+  blob: Vec<u8>,
+  target: u64,
+  dataset: Arc<Dataset>,
+}
+
+struct Share {
+  job_id: String,
+  nonce: u32,
+  hash: [u8; 32],
+}
+
+#[derive(Default)]
+struct Slot {
+  job: Option<Arc<Job>>,
+  stop: bool,
+}
+
+struct Shared {
+  slot: Mutex<Slot>,
+  wake: Condvar,
+  /// Incrémenté à chaque changement de travail : les threads le lisent à chaque hash.
+  generation: AtomicU64,
+  paused: AtomicBool,
+  hashes: AtomicU64,
+}
+
+impl Shared {
+  fn publish(&self, job: Option<Arc<Job>>) {
+    let mut slot = self.slot.lock().unwrap();
+    slot.job = job;
+    self.generation.fetch_add(1, Ordering::SeqCst);
+    self.wake.notify_all();
+  }
+}
+
+fn worker(
+  shared: Arc<Shared>,
+  index: usize,
+  count: usize,
+  qos: Qos,
+  shares: mpsc::UnboundedSender<Share>,
+) {
+  set_qos(qos);
+  let mut vm: Option<(Vm, *const Dataset)> = None;
+  // Point de départ aléatoire dans la tranche de nonces du thread : deux instances du mineur sur
+  // le même travail ne refont pas les mêmes hashes.
+  let mut salt = [0u8; 4];
+  let _ = getrandom(&mut salt);
+  let slice = u32::MAX / count as u32;
+
+  loop {
+    // Attend un travail (ou l'arrêt).
+    let (job, seen) = {
+      let mut slot = shared.slot.lock().unwrap();
+      loop {
+        if slot.stop {
+          return;
+        }
+        if !shared.paused.load(Ordering::Relaxed) {
+          if let Some(job) = slot.job.clone() {
+            break (job, shared.generation.load(Ordering::SeqCst));
+          }
+        }
+        // Sans travail, on libère la machine virtuelle : le dataset périmé peut être désalloué.
+        drop(vm.take());
+        slot = shared.wake.wait(slot).unwrap();
+      }
+    };
+
+    let dataset_ptr = Arc::as_ptr(&job.dataset);
+    if vm.as_ref().map_or(true, |(_, p)| *p != dataset_ptr) {
+      drop(vm.take());
+      match Vm::fast(job.dataset.clone()) {
+        Ok(new) => vm = Some((new, dataset_ptr)),
+        Err(_) => return,
+      }
+    }
+    let machine = &mut vm.as_mut().expect("créée ci-dessus").0;
+
+    let mut blob = job.blob.clone();
+    let mut nonce = (index as u32).wrapping_mul(slice).wrapping_add(u32::from_le_bytes(salt) % slice.max(1));
+    blob[NONCE_OFFSET .. NONCE_OFFSET + 4].copy_from_slice(&nonce.to_le_bytes());
+    machine.first(&blob);
+    let mut local = 0u64;
+
+    loop {
+      let next = nonce.wrapping_add(1);
+      blob[NONCE_OFFSET .. NONCE_OFFSET + 4].copy_from_slice(&next.to_le_bytes());
+      let hash = machine.next(&blob);
+      local += 1;
+
+      // Un hash est valide si ses 8 octets de poids fort (petit-boutiste) sont sous la cible.
+      if u64::from_le_bytes(hash[24 ..].try_into().expect("8 octets")) < job.target {
+        let _ = shares.send(Share { job_id: job.id.clone(), nonce, hash });
+      }
+      nonce = next;
+
+      if local == 32 {
+        shared.hashes.fetch_add(local, Ordering::Relaxed);
+        local = 0;
+      }
+      if shared.generation.load(Ordering::Relaxed) != seen || shared.paused.load(Ordering::Relaxed) {
+        // Vide le pipeline : le hash en cours appartient à l'ancien travail.
+        let _ = machine.last();
+        shared.hashes.fetch_add(local + 1, Ordering::Relaxed);
+        break;
+      }
+    }
+  }
+}
+
+fn getrandom(buf: &mut [u8]) -> Result<(), ()> {
+  let rc = unsafe { libc::getentropy(buf.as_mut_ptr().cast(), buf.len()) };
+  if rc == 0 {
+    Ok(())
+  } else {
+    Err(())
+  }
+}
+
+/// Cible 64 bits à partir du champ `target` Stratum (4 ou 8 octets, petit-boutiste, en hex).
+fn parse_target(hex_target: &str) -> Option<u64> {
+  let bytes = hex::decode(hex_target).ok()?;
+  match bytes.len() {
+    4 => {
+      let t = u32::from_le_bytes(bytes.try_into().ok()?) as u64;
+      (t != 0).then(|| u64::MAX / (0xFFFF_FFFF / t))
+    }
+    8 => Some(u64::from_le_bytes(bytes.try_into().ok()?)),
+    _ => None,
+  }
+}
+
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct Stats {
+  pub running: bool,
+  pub paused: bool,
+  /// Code d'état : "stopped", "connecting", "dataset", "mining", "paused" ou "retrying".
+  pub status: String,
+  pub threads: usize,
+  pub hashrate_10s: f64,
+  pub hashrate_60s: f64,
+  pub total_hashes: u64,
+  pub accepted: u64,
+  pub rejected: u64,
+  pub difficulty: u64,
+  pub height: u64,
+  pub pool: String,
+  /// Détail de la dernière erreur (état « retrying »), déjà traduit.
+  pub message: String,
+  pub uptime_secs: u64,
+}
+
+#[derive(Default)]
+struct Meter {
+  samples: VecDeque<(Instant, u64)>,
+}
+
+impl Meter {
+  fn push(&mut self, total: u64) {
+    let now = Instant::now();
+    self.samples.push_back((now, total));
+    while self.samples.front().is_some_and(|(t, _)| now.duration_since(*t) > Duration::from_secs(75)) {
+      self.samples.pop_front();
+    }
+  }
+
+  fn rate(&self, window: Duration) -> f64 {
+    let Some(&(now, latest)) = self.samples.back() else { return 0.0 };
+    let old = self
+      .samples
+      .iter()
+      .find(|(t, _)| now.duration_since(*t) <= window)
+      .copied()
+      .unwrap_or((now, latest));
+    let secs = now.duration_since(old.0).as_secs_f64();
+    if secs < 0.5 {
+      0.0
+    } else {
+      (latest - old.1) as f64 / secs
+    }
+  }
+}
+
+struct Info {
+  status: String,
+  message: String,
+  accepted: u64,
+  rejected: u64,
+  difficulty: u64,
+  height: u64,
+  meter: Meter,
+}
+
+pub struct Config {
+  pub pool: Endpoint,
+  pub user: String,
+  pub pass: String,
+  pub profile: Profile,
+}
+
+/// Un mineur en cours d'exécution. `stop` (ou la destruction) arrête tout proprement.
+pub struct Miner {
+  shared: Arc<Shared>,
+  info: Arc<Mutex<Info>>,
+  workers: Vec<JoinHandle<()>>,
+  net_task: Option<tokio::task::JoinHandle<()>>,
+  started: Instant,
+  threads: usize,
+  pool: String,
+}
+
+fn spawn_workers(
+  shared: &Arc<Shared>,
+  groups: &[(usize, Qos)],
+  shares: &mpsc::UnboundedSender<Share>,
+) -> Vec<JoinHandle<()>> {
+  let plan: Vec<Qos> = groups.iter().flat_map(|(n, q)| std::iter::repeat(*q).take(*n)).collect();
+  let count = plan.len();
+  plan
+    .into_iter()
+    .enumerate()
+    .map(|(i, qos)| {
+      let (shared, shares) = (shared.clone(), shares.clone());
+      std::thread::Builder::new()
+        .name(format!("metalxmr-miner-{i}"))
+        .spawn(move || worker(shared, i, count, qos, shares))
+        .expect("création d'un thread de minage")
+    })
+    .collect()
+}
+
+fn new_shared() -> Arc<Shared> {
+  Arc::new(Shared {
+    slot: Mutex::new(Slot::default()),
+    wake: Condvar::new(),
+    generation: AtomicU64::new(0),
+    paused: AtomicBool::new(false),
+    hashes: AtomicU64::new(0),
+  })
+}
+
+impl Miner {
+  /// Lance le minage. Doit être appelé dans un runtime tokio.
+  pub fn start(tor: Option<Tor>, config: Config) -> Result<Miner, String> {
+    config.pool.check_confidential()?;
+    let groups = plan(config.profile);
+    let threads = groups.iter().map(|g| g.0).sum();
+    let shared = new_shared();
+    let info = Arc::new(Mutex::new(Info {
+      status: "connecting".into(),
+      message: String::new(),
+      accepted: 0,
+      rejected: 0,
+      difficulty: 0,
+      height: 0,
+      meter: Meter::default(),
+    }));
+    let (tx, rx) = mpsc::unbounded_channel();
+    let workers = spawn_workers(&shared, &groups, &tx);
+    let pool = format!("{}:{}", config.pool.host, config.pool.port);
+    let net_task = tokio::spawn(stratum_loop(tor, config, shared.clone(), info.clone(), rx));
+    Ok(Miner {
+      shared,
+      info,
+      workers,
+      net_task: Some(net_task),
+      started: Instant::now(),
+      threads,
+      pool,
+    })
+  }
+
+  pub fn set_paused(&self, paused: bool) {
+    self.shared.paused.store(paused, Ordering::SeqCst);
+    let _guard = self.shared.slot.lock().unwrap();
+    self.shared.wake.notify_all();
+  }
+
+  pub fn stats(&self) -> Stats {
+    let total = self.shared.hashes.load(Ordering::Relaxed);
+    let mut info = self.info.lock().unwrap();
+    info.meter.push(total);
+    let paused = self.shared.paused.load(Ordering::Relaxed);
+    Stats {
+      running: true,
+      paused,
+      status: if paused { "paused".into() } else { info.status.clone() },
+      message: info.message.clone(),
+      threads: self.threads,
+      hashrate_10s: info.meter.rate(Duration::from_secs(10)),
+      hashrate_60s: info.meter.rate(Duration::from_secs(60)),
+      total_hashes: total,
+      accepted: info.accepted,
+      rejected: info.rejected,
+      difficulty: info.difficulty,
+      height: info.height,
+      pool: self.pool.clone(),
+      uptime_secs: self.started.elapsed().as_secs(),
+    }
+  }
+
+  pub fn stop(mut self) {
+    self.shutdown();
+  }
+
+  fn shutdown(&mut self) {
+    if let Some(task) = self.net_task.take() {
+      task.abort();
+    }
+    {
+      let mut slot = self.shared.slot.lock().unwrap();
+      slot.stop = true;
+      slot.job = None;
+      self.shared.generation.fetch_add(1, Ordering::SeqCst);
+      self.shared.wake.notify_all();
+    }
+    for w in self.workers.drain(..) {
+      let _ = w.join();
+    }
+  }
+}
+
+impl Drop for Miner {
+  fn drop(&mut self) {
+    self.shutdown();
+  }
+}
+
+fn set_status(info: &Mutex<Info>, status: impl Into<String>) {
+  info.lock().unwrap().status = status.into();
+}
+
+async fn stratum_loop(
+  tor: Option<Tor>,
+  config: Config,
+  shared: Arc<Shared>,
+  info: Arc<Mutex<Info>>,
+  mut shares: mpsc::UnboundedReceiver<Share>,
+) {
+  let mut backoff = 2u64;
+  let mut dataset: Option<Arc<Dataset>> = None;
+  loop {
+    set_status(&info, "connecting");
+    let err = match stratum_session(tor.as_ref(), &config, &shared, &info, &mut shares, &mut dataset).await {
+      Ok(()) => t("connexion fermée par le pool", "connection closed by the pool").to_string(),
+      Err(e) => e,
+    };
+    // Sans pool, miner ne sert à rien : on met les threads au repos jusqu'à la reconnexion.
+    shared.publish(None);
+    {
+      let mut info = info.lock().unwrap();
+      info.status = "retrying".into();
+      info.message = format!("{err} — {} {backoff} s", t("nouvelle tentative dans", "retrying in"));
+    }
+    tokio::time::sleep(Duration::from_secs(backoff)).await;
+    backoff = (backoff * 2).min(60);
+    // Purge les parts trouvées pour une session morte.
+    while shares.try_recv().is_ok() {}
+  }
+}
+
+async fn stratum_session(
+  tor: Option<&Tor>,
+  config: &Config,
+  shared: &Arc<Shared>,
+  info: &Arc<Mutex<Info>>,
+  shares: &mut mpsc::UnboundedReceiver<Share>,
+  dataset: &mut Option<Arc<Dataset>>,
+) -> Result<(), String> {
+  let stream = tokio::time::timeout(Duration::from_secs(90), net::connect(tor, &config.pool))
+    .await
+    .map_err(|_| t("délai de connexion dépassé", "connection timed out").to_string())??;
+  let (read, mut write) = tokio::io::split(stream);
+  let mut lines = BufReader::new(read).lines();
+
+  let login = json!({
+    "id": 1, "jsonrpc": "2.0", "method": "login",
+    "params": { "login": config.user, "pass": config.pass, "agent": "metalxmr", "algo": ["rx/0"] }
+  });
+  write.write_all(format!("{login}\n").as_bytes()).await.map_err(|e| format!("{} {e}", t("envoi :", "send:")))?;
+
+  let mut session = String::new();
+  let mut next_id = 2u64;
+  let mut keepalive = tokio::time::interval(Duration::from_secs(60));
+  keepalive.tick().await;
+
+  loop {
+    tokio::select! {
+      line = lines.next_line() => {
+        let Some(line) = line.map_err(|e| format!("{} {e}", t("lecture :", "read:")))? else { return Ok(()) };
+        if line.len() > 1 << 20 {
+          return Err(t("message du pool trop long", "pool message too long").into());
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+
+        if msg.get("method").and_then(Value::as_str) == Some("job") {
+          apply_job(&msg["params"], shared, info, dataset).await?;
+        } else if msg.get("id").and_then(Value::as_u64) == Some(1) {
+          if let Some(e) = msg.get("error").filter(|e| !e.is_null()) {
+            return Err(format!(
+              "{} {}",
+              t("connexion refusée par le pool :", "login refused by the pool:"),
+              e["message"].as_str().unwrap_or("error")
+            ));
+          }
+          session = msg["result"]["id"].as_str().unwrap_or_default().to_owned();
+          apply_job(&msg["result"]["job"], shared, info, dataset).await?;
+        } else if msg.get("id").is_some() {
+          // Réponse à une part soumise.
+          let mut info = info.lock().unwrap();
+          if msg.get("error").is_some_and(|e| !e.is_null()) {
+            info.rejected += 1;
+          } else if msg["result"]["status"].as_str() == Some("OK") {
+            info.accepted += 1;
+          }
+        }
+      }
+      share = shares.recv() => {
+        let Some(share) = share else { return Ok(()) };
+        let submit = json!({
+          "id": next_id, "jsonrpc": "2.0", "method": "submit",
+          "params": {
+            "id": session, "job_id": share.job_id,
+            "nonce": hex::encode(share.nonce.to_le_bytes()), "result": hex::encode(share.hash)
+          }
+        });
+        next_id += 1;
+        write.write_all(format!("{submit}\n").as_bytes()).await.map_err(|e| format!("{} {e}", t("envoi :", "send:")))?;
+      }
+      _ = keepalive.tick() => {
+        let ping = json!({ "id": 0, "jsonrpc": "2.0", "method": "keepalived", "params": { "id": session } });
+        write.write_all(format!("{ping}\n").as_bytes()).await.map_err(|e| format!("{} {e}", t("envoi :", "send:")))?;
+      }
+    }
+  }
+}
+
+async fn apply_job(
+  job: &Value,
+  shared: &Arc<Shared>,
+  info: &Arc<Mutex<Info>>,
+  dataset: &mut Option<Arc<Dataset>>,
+) -> Result<(), String> {
+  let blob = hex::decode(job["blob"].as_str().unwrap_or_default()).map_err(|_| t("travail illisible", "unreadable job"))?;
+  if blob.len() < NONCE_OFFSET + 4 || blob.len() > 512 {
+    return Err(t("travail illisible (taille du blob)", "unreadable job (blob size)").into());
+  }
+  let target = job["target"].as_str().and_then(parse_target).ok_or(t("travail illisible (cible)", "unreadable job (target)"))?;
+  let seed = hex::decode(job["seed_hash"].as_str().unwrap_or_default()).map_err(|_| t("travail illisible", "unreadable job"))?;
+  if seed.len() != 32 {
+    return Err(t("travail illisible (graine)", "unreadable job (seed)").into());
+  }
+  let id = job["job_id"].as_str().unwrap_or_default().to_owned();
+  let height = job["height"].as_u64().unwrap_or(0);
+
+  let current = match dataset.as_ref().filter(|d| d.seed == seed) {
+    Some(d) => d.clone(),
+    None => {
+      // Nouvelle graine (~tous les 2 jours) : on arrête les threads et on libère l'ancien dataset
+      // avant d'allouer le nouveau.
+      shared.publish(None);
+      *dataset = None;
+      set_status(info, "dataset");
+      let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+      let built = tokio::task::spawn_blocking(move || Dataset::build(&seed, threads))
+        .await
+        .map_err(|e| format!("dataset : {e}"))??;
+      *dataset = Some(built.clone());
+      built
+    }
+  };
+
+  {
+    let mut info = info.lock().unwrap();
+    info.status = "mining".into();
+    info.message.clear();
+    info.difficulty = u64::MAX / target.max(1);
+    info.height = height;
+  }
+  shared.publish(Some(Arc::new(Job { id, blob, target, dataset: current })));
+  Ok(())
+}
+
+/// Mesure le hashrate réel d'un profil pendant `secs` secondes (dataset fourni).
+pub fn benchmark(dataset: Arc<Dataset>, groups: &[(usize, Qos)], secs: f64) -> f64 {
+  let shared = new_shared();
+  let (tx, _rx) = mpsc::unbounded_channel();
+  let workers = spawn_workers(&shared, groups, &tx);
+  // Cible nulle : aucun hash n'est jamais « valide », on ne fait que compter.
+  shared.publish(Some(Arc::new(Job { id: String::new(), blob: vec![0u8; 76], target: 0, dataset })));
+  // Laisse les machines virtuelles se créer avant de mesurer.
+  std::thread::sleep(Duration::from_millis(500));
+  let (t0, h0) = (Instant::now(), shared.hashes.load(Ordering::Relaxed));
+  std::thread::sleep(Duration::from_secs_f64(secs));
+  let rate = (shared.hashes.load(Ordering::Relaxed) - h0) as f64 / t0.elapsed().as_secs_f64();
+  {
+    let mut slot = shared.slot.lock().unwrap();
+    slot.stop = true;
+    slot.job = None;
+    shared.generation.fetch_add(1, Ordering::SeqCst);
+    shared.wake.notify_all();
+  }
+  for w in workers {
+    let _ = w.join();
+  }
+  rate
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn targets() {
+    // Difficulté 1000 encodée sur 4 octets, comme l'envoient les pools.
+    let t32 = (0xFFFF_FFFFu64 / 1000) as u32;
+    let target = parse_target(&hex::encode(t32.to_le_bytes())).unwrap();
+    let diff = u64::MAX / target;
+    assert!((999 ..= 1001).contains(&diff), "difficulté {diff}");
+    assert_eq!(parse_target("ffffffffffffff00").unwrap(), 0x00ff_ffff_ffff_ffff);
+    assert!(parse_target("00000000").is_none());
+    assert!(parse_target("zz").is_none());
+  }
+
+  #[test]
+  fn plans_cover_all_profiles() {
+    let (p, e) = cores();
+    assert!(p >= 1);
+    assert_eq!(plan(Profile::Balanced), vec![(p, Qos::High)]);
+    assert_eq!(plan(Profile::Max), vec![(p + e, Qos::High)]);
+    assert!(plan(Profile::Eco)[0].0 >= 1);
+  }
+
+  #[test]
+  fn meter_rates() {
+    let mut m = Meter::default();
+    let now = Instant::now();
+    m.samples.push_back((now - Duration::from_secs(10), 0));
+    m.samples.push_back((now, 10_000));
+    let r = m.rate(Duration::from_secs(60));
+    assert!((r - 1000.0).abs() < 1.0, "{r}");
+  }
+}

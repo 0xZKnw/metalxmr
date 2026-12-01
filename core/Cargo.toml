@@ -1,0 +1,22 @@
+[package]
+name = "metalxmr-core"
+version = "0.1.0"
+edition = "2021"
+description = "Cœur du wallet MetalXMR : clés, coffre chiffré, scan, envoi. Compile en natif et en WASM."
+
+[dependencies]
+monero-wallet = "0.2.0"
+monero-daemon-rpc = "0.2.0"
+monero-seed = { git = "https://github.com/monero-oxide/monero-wallet-util", rev = "011f90d73f79bd96cc29f524e3a55d2cf9a5d7b1" }
+curve25519-dalek = { version = "4", features = ["zeroize", "precomputed-tables"] }
+zeroize = { version = "1", features = ["zeroize_derive", "serde"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+chacha20poly1305 = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+hex = "0.4"
+thiserror = "2"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.2", features = ["js"] }

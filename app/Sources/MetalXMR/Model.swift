@@ -1,0 +1,452 @@
+import AppKit
+import Foundation
+import IOKit.ps
+
+struct WalletInfo {
+  var net = ""
+  var address = ""
+  var balance = "0"
+  var unlocked = "0"
+  var pendingOut = "0"
+  var scannedHeight = 0
+
+  init() {}
+  init(_ d: [String: Any]) {
+    net = d["net"] as? String ?? ""
+    address = d["address"] as? String ?? ""
+    balance = d["balance"] as? String ?? "0"
+    unlocked = d["unlocked"] as? String ?? "0"
+    pendingOut = d["pending_out"] as? String ?? "0"
+    scannedHeight = d["scanned_height"] as? Int ?? 0
+  }
+}
+
+struct TxEntry: Identifiable {
+  let id: String
+  let amount: String
+  let incoming: Bool
+  let fee: String?
+  let dest: String?
+  let height: Int?
+  let time: Date?
+  let confirmations: Int
+
+  init(_ d: [String: Any]) {
+    id = d["tx"] as? String ?? UUID().uuidString
+    amount = d["amount"] as? String ?? "0"
+    incoming = d["incoming"] as? Bool ?? true
+    fee = d["fee"] as? String
+    dest = d["dest"] as? String
+    height = d["height"] as? Int
+    time = (d["time"] as? Double).map { Date(timeIntervalSince1970: $0) }
+    confirmations = d["confirmations"] as? Int ?? 0
+  }
+}
+
+struct MinerStats {
+  var running = false
+  var paused = false
+  /// Code : stopped, connecting, dataset, mining, paused, retrying.
+  var status = "stopped"
+  var message = ""
+  var threads = 0
+  var hashrate10 = 0.0
+  var hashrate60 = 0.0
+  var accepted = 0
+  var rejected = 0
+  var difficulty = 0
+  var height = 0
+  var uptime = 0
+
+  init() {}
+  init(_ d: [String: Any]) {
+    running = d["running"] as? Bool ?? false
+    paused = d["paused"] as? Bool ?? false
+    status = d["status"] as? String ?? "stopped"
+    message = d["message"] as? String ?? ""
+    threads = d["threads"] as? Int ?? 0
+    hashrate10 = d["hashrate_10s"] as? Double ?? 0
+    hashrate60 = d["hashrate_60s"] as? Double ?? 0
+    accepted = d["accepted"] as? Int ?? 0
+    rejected = d["rejected"] as? Int ?? 0
+    difficulty = d["difficulty"] as? Int ?? 0
+    height = d["height"] as? Int ?? 0
+    uptime = d["uptime_secs"] as? Int ?? 0
+  }
+}
+
+struct Prepared {
+  let dest: String
+  let amount: String
+  let fee: String
+  let total: String
+}
+
+enum Phase: Equatable {
+  case starting(String)
+  case failed(String)
+  case onboarding
+  case locked
+  case ready
+}
+
+/// Nœuds publics par défaut, joints via Tor en HTTPS. Modifiables dans les réglages ;
+/// une adresse .onion ou votre propre nœud reste le meilleur choix.
+enum Nodes {
+  static let defaults: [String: [String]] = [
+    "mainnet": [
+      "https://node2.monerodevs.org:18089",
+      "https://monero.stackwallet.com:18081",
+      "https://mainnet.xmr.kernal.eu:18089",
+    ],
+    "stagenet": ["https://stagenet.xmr.kernal.eu:38089"],
+  ]
+}
+
+@MainActor
+final class AppModel: ObservableObject {
+  @Published var phase: Phase = .starting(t("Démarrage de Tor…", "Starting Tor…"))
+  @Published var net: String = UserDefaults.standard.string(forKey: "net") ?? "stagenet"
+  @Published var nodeURL = ""
+  @Published var nodeHeight = 0
+  @Published var torReady = false
+  @Published var wallet = WalletInfo()
+  @Published var history: [TxEntry] = []
+  @Published var addresses: [(index: Int, address: String)] = []
+  @Published var syncing = false
+  /// Hauteur scannée au déverrouillage : origine de la barre de progression.
+  @Published var syncStart = 0
+  @Published var syncError: String?
+  @Published var miner = MinerStats()
+  @Published var minerError: String?
+  @Published var cpuInfo = ""
+  @Published var cores = (p: 0, e: 0)
+
+  // Réglages persistés (aucun secret).
+  @Published var customNode: String = UserDefaults.standard.string(forKey: "customNode") ?? "" {
+    didSet { UserDefaults.standard.set(customNode, forKey: "customNode") }
+  }
+  @Published var pool: String = UserDefaults.standard.string(forKey: "pool") ?? "127.0.0.1:3333" {
+    didSet { UserDefaults.standard.set(pool, forKey: "pool") }
+  }
+  @Published var profile: String = UserDefaults.standard.string(forKey: "profile") ?? "balanced" {
+    didSet { UserDefaults.standard.set(profile, forKey: "profile") }
+  }
+  @Published var pauseOnBattery: Bool = UserDefaults.standard.object(forKey: "pauseOnBattery") as? Bool ?? true {
+    didSet { UserDefaults.standard.set(pauseOnBattery, forKey: "pauseOnBattery") }
+  }
+  @Published var autoLockMinutes: Int = UserDefaults.standard.object(forKey: "autoLock") as? Int ?? 5 {
+    didSet { UserDefaults.standard.set(autoLockMinutes, forKey: "autoLock") }
+  }
+
+  /// Langue choisie : "system", "fr" ou "en".
+  @Published var language: String = UserDefaults.standard.string(forKey: "language") ?? "system" {
+    didSet {
+      UserDefaults.standard.set(language, forKey: "language")
+      applyLanguage()
+    }
+  }
+  /// Vrai si l'interface est en français (sert aussi à reconstruire les vues au changement).
+  @Published private(set) var french = L10n.french
+
+  init() {
+    applyLanguage()
+  }
+
+  private func applyLanguage() {
+    L10n.french = L10n.resolve(language)
+    french = L10n.french
+    Task { _ = try? await Core.call("set_lang", ["lang": L10n.code]) }
+  }
+
+  var minerStatusText: String {
+    switch miner.status {
+    case "connecting": return t("Connexion au pool…", "Connecting to the pool…")
+    case "dataset": return t("Préparation du dataset (~10 s)…", "Preparing the dataset (~10 s)…")
+    case "mining":
+      return miner.height > 0 ? t("Minage · bloc \(miner.height)", "Mining · block \(miner.height)") : t("Minage", "Mining")
+    case "paused": return t("En pause (batterie ou chauffe)", "Paused (battery or heat)")
+    case "retrying": return miner.message.isEmpty ? t("Reconnexion…", "Reconnecting…") : miner.message
+    default: return t("À l'arrêt", "Stopped")
+    }
+  }
+
+  private var syncTask: Task<Void, Never>?
+  private var minerTask: Task<Void, Never>?
+  private var lastActivity = Date()
+  private var observers: [Any] = []
+
+  var dataDir: URL {
+    FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("MetalXMR")
+  }
+
+  func start() async {
+    #if DEMO
+      loadDemo()
+      return
+    #endif
+    do {
+      let info = try await Core.call("init", ["data_dir": dataDir.path, "lang": L10n.code])
+      cpuInfo = info["cpu"] as? String ?? ""
+      cores = (info["cores_p"] as? Int ?? 0, info["cores_e"] as? Int ?? 0)
+      // Le coffre ne doit partir ni dans Time Machine ni dans iCloud.
+      var dir = dataDir
+      var values = URLResourceValues()
+      values.isExcludedFromBackup = true
+      try? dir.setResourceValues(values)
+
+      phase = .starting(t("Démarrage de Tor…", "Starting Tor…"))
+      try await Core.call("tor_start")
+      torReady = true
+      phase = .starting(t("Connexion à un nœud Monero via Tor…", "Connecting to a Monero node through Tor…"))
+      try await connectNode()
+      let exists = try await Core.call("wallet_exists", ["net": net])["exists"] as? Bool ?? false
+      phase = exists ? .locked : .onboarding
+      installLockTriggers()
+      startMinerLoop()
+    } catch {
+      phase = .failed(error.localizedDescription)
+    }
+  }
+
+  #if DEMO
+    /// Données factices pour vérifier l'interface (compilation `--demo` uniquement, sans moteur).
+    private func loadDemo() {
+      net = "stagenet"
+      torReady = true
+      nodeURL = "https://stagenet.exemple:38089"
+      nodeHeight = 2_262_590
+      cores = (4, 6)
+      cpuInfo = t("JIT oui · AES matériel oui", "JIT yes · hardware AES yes")
+      wallet.net = "stagenet"
+      wallet.address = "57H4XGTb66yMF6AYgyVNLuSqL6wSJaJd96rooeACvbkmjBsn9gsVV6BM67u3rG38QGYNQpLXhj2wfUCMQWtS7XPS9GvX4z3"
+      wallet.balance = "8.19"
+      wallet.unlocked = "7.94"
+      wallet.scannedHeight = 2_262_590
+      let now = Date().timeIntervalSince1970
+      history = [
+        TxEntry(["tx": "a3f1c0de9b…", "amount": "0.25", "incoming": true, "height": 2_262_586, "time": now - 500, "confirmations": 4]),
+        TxEntry(["tx": "77b2e4410a…", "amount": "1.5", "incoming": false, "fee": "0.00003062", "dest": "78MQEcHpYfGT…", "height": 2_261_900, "time": now - 90_000, "confirmations": 690]),
+        TxEntry(["tx": "0c9d2f5e61…", "amount": "9.44003062", "incoming": true, "height": 2_260_100, "time": now - 300_000, "confirmations": 2490]),
+      ]
+      addresses = [(0, wallet.address), (1, "78MQEcHpYfGTYJZHxmuHuFKd2C9MnmU7s1NbMPDeVndqMZfo1JPiPeDCLFzVZkVdgAgTGtoE2FyFoHF3xEuDEbvPMF2GZXF")]
+      if ProcessInfo.processInfo.environment["METALXMR_DEMO_MINING"] != nil {
+        miner = MinerStats(["running": true, "status": "mining", "threads": 4, "hashrate_10s": 2431.0, "hashrate_60s": 2418.0, "accepted": 12, "height": 2_262_590])
+      }
+      phase = .ready
+    }
+  #endif
+
+  func connectNode() async throws {
+    let candidates = customNode.isEmpty ? (Nodes.defaults[net] ?? []) : [customNode]
+    var lastError: Error = CoreError(message: t("Aucun nœud configuré pour ce réseau", "No node configured for this network"))
+    for url in candidates {
+      do {
+        let res = try await Core.call("node_connect", ["url": url])
+        nodeURL = url
+        nodeHeight = res["height"] as? Int ?? 0
+        return
+      } catch { lastError = error }
+    }
+    throw lastError
+  }
+
+  func switchNet(_ new: String) async {
+    guard new != net else { return }
+    await lock()
+    net = new
+    UserDefaults.standard.set(new, forKey: "net")
+    customNode = ""
+    phase = .starting(t("Connexion à un nœud Monero via Tor…", "Connecting to a Monero node through Tor…"))
+    do {
+      try await connectNode()
+      let exists = try await Core.call("wallet_exists", ["net": net])["exists"] as? Bool ?? false
+      phase = exists ? .locked : .onboarding
+    } catch {
+      phase = .failed(error.localizedDescription)
+    }
+  }
+
+  // MARK: Wallet
+
+  func create(password: String) async throws -> String {
+    let res = try await Core.call("wallet_create", ["net": net, "password": password])
+    wallet = WalletInfo(res)
+    return res["mnemonic"] as? String ?? ""
+  }
+
+  func restore(mnemonic: String, password: String, height: Int) async throws {
+    let res = try await Core.call(
+      "wallet_restore", ["net": net, "password": password, "mnemonic": mnemonic, "restore_height": height])
+    wallet = WalletInfo(res)
+    enter()
+  }
+
+  func unlock(password: String) async throws {
+    wallet = WalletInfo(try await Core.call("wallet_open", ["net": net, "password": password]))
+    enter()
+  }
+
+  /// Passe à l'écran principal et lance la synchronisation.
+  func enter() {
+    phase = .ready
+    syncStart = wallet.scannedHeight
+    lastActivity = Date()
+    startSyncLoop()
+    Task { await refreshLists() }
+  }
+
+  func lock() async {
+    syncTask?.cancel()
+    syncTask = nil
+    _ = try? await Core.call("wallet_close")
+    wallet = WalletInfo()
+    history = []
+    addresses = []
+    NSPasteboard.general.clearContents()
+    if phase == .ready { phase = .locked }
+  }
+
+  func refreshLists() async {
+    if let list = try? await Core.callAny("history") as? [[String: Any]] {
+      history = list.map(TxEntry.init)
+    }
+    if let list = try? await Core.callAny("addresses") as? [[String: Any]] {
+      addresses = list.map { ($0["index"] as? Int ?? 0, $0["address"] as? String ?? "") }
+    }
+  }
+
+  func newSubaddress() async {
+    _ = try? await Core.call("new_subaddress")
+    await refreshLists()
+  }
+
+  private func startSyncLoop() {
+    syncTask?.cancel()
+    syncTask = Task { [weak self] in
+      while !Task.isCancelled {
+        guard let self else { return }
+        var done = false
+        do {
+          self.syncing = true
+          let res = try await Core.call("sync", ["max_blocks": 200])
+          if Task.isCancelled { return }
+          done = res["done"] as? Bool ?? true
+          self.nodeHeight = res["tip"] as? Int ?? self.nodeHeight
+          if let w = res["wallet"] as? [String: Any] { self.wallet = WalletInfo(w) }
+          self.syncError = nil
+          if done || (res["new_outputs"] as? Int ?? 0) > 0 { await self.refreshLists() }
+        } catch {
+          if Task.isCancelled { return }
+          self.syncError = error.localizedDescription
+          done = true
+        }
+        if done {
+          self.syncing = false
+          try? await Task.sleep(for: .seconds(20))
+        }
+      }
+    }
+  }
+
+  // MARK: Envoi
+
+  func prepareSend(dest: String, amount: String, priority: String) async throws -> Prepared {
+    let r = try await Core.call("send_prepare", ["dest": dest, "amount": amount, "priority": priority])
+    return Prepared(
+      dest: r["dest"] as? String ?? "", amount: r["amount"] as? String ?? "", fee: r["fee"] as? String ?? "",
+      total: r["total"] as? String ?? "")
+  }
+
+  func commitSend() async throws -> String {
+    let r = try await Core.call("send_commit")
+    if let w = r["wallet"] as? [String: Any] { wallet = WalletInfo(w) }
+    await refreshLists()
+    return r["tx"] as? String ?? ""
+  }
+
+  func cancelSend() async { _ = try? await Core.call("send_cancel") }
+
+  func revealMnemonic(password: String) async throws -> String {
+    try await Core.call("mnemonic", ["password": password])["mnemonic"] as? String ?? ""
+  }
+
+  // MARK: Minage
+
+  func startMiner() async {
+    do {
+      let user = wallet.address.isEmpty ? "x" : wallet.address
+      miner = MinerStats(try await Core.call("miner_start", ["pool": pool, "user": user, "profile": profile]))
+      minerError = nil
+    } catch {
+      minerError = error.localizedDescription
+    }
+  }
+
+  func stopMiner() async {
+    _ = try? await Core.call("miner_stop")
+    miner = MinerStats()
+  }
+
+  private func startMinerLoop() {
+    minerTask?.cancel()
+    minerTask = Task { [weak self] in
+      while !Task.isCancelled {
+        try? await Task.sleep(for: .seconds(2))
+        guard let self else { return }
+        self.checkAutoLock()
+        guard self.miner.running else { continue }
+        // Sur batterie ou en surchauffe, on suspend plutôt que d'user la machine.
+        let hot = ProcessInfo.processInfo.thermalState.rawValue >= ProcessInfo.ThermalState.serious.rawValue
+        let shouldPause = hot || (self.pauseOnBattery && Self.onBattery())
+        if shouldPause != self.miner.paused {
+          _ = try? await Core.call("miner_pause", ["paused": shouldPause])
+        }
+        if let s = try? await Core.call("miner_stats") { self.miner = MinerStats(s) }
+      }
+    }
+  }
+
+  static func onBattery() -> Bool {
+    guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return false }
+    let type = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String?
+    return type == kIOPMBatteryPowerKey
+  }
+
+  // MARK: Verrouillage automatique
+
+  func touch() { lastActivity = Date() }
+
+  private func checkAutoLock() {
+    guard phase == .ready, autoLockMinutes > 0 else { return }
+    if Date().timeIntervalSince(lastActivity) > Double(autoLockMinutes * 60) {
+      Task { await lock() }
+    }
+  }
+
+  private func installLockTriggers() {
+    guard observers.isEmpty else { return }
+    let lockNow: @Sendable (Notification) -> Void = { [weak self] _ in
+      Task { @MainActor in await self?.lock() }
+    }
+    // Mise en veille de l'écran ou verrouillage de la session : on efface les clés de la mémoire.
+    observers.append(
+      NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main, using: lockNow))
+    observers.append(
+      NSWorkspace.shared.notificationCenter.addObserver(
+        forName: NSWorkspace.willSleepNotification, object: nil, queue: .main, using: lockNow))
+    observers.append(
+      DistributedNotificationCenter.default().addObserver(
+        forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main, using: lockNow))
+    if let monitor = NSEvent.addLocalMonitorForEvents(
+      matching: [.keyDown, .leftMouseDown, .scrollWheel, .mouseMoved],
+      handler: { [weak self] event in
+        Task { @MainActor in self?.touch() }
+        return event
+      })
+    {
+      observers.append(monitor)
+    }
+  }
+}

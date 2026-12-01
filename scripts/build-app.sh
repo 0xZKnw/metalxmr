@@ -1,0 +1,59 @@
+#!/bin/bash
+# Compile la bibliothèque Rust puis l'app SwiftUI, et assemble build/MetalXMR.app.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+# SwiftUI a besoin du plugin de macros livré avec Xcode (absent des Command Line Tools).
+export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
+export MACOSX_DEPLOYMENT_TARGET=14.0
+
+# `--demo` : variante d'aperçu avec des données factices (aucun moteur, aucun réseau).
+FLAGS=()
+APP=build/MetalXMR.app
+if [ "${1:-}" = "--demo" ]; then
+  FLAGS=(-Xswiftc -DDEMO --scratch-path .build-demo)
+  APP=build/MetalXMR-demo.app
+fi
+
+cargo build --release -p metalxmr-native
+(cd app && swift build -c release ${FLAGS[@]+"${FLAGS[@]}"} 2>&1 | grep -vE "was built for newer|^$" || true)
+BIN="$(cd app && swift build -c release ${FLAGS[@]+"${FLAGS[@]}"} --show-bin-path)/MetalXMR"
+[ -x "$BIN" ] || { echo "échec de la compilation Swift" >&2; exit 1; }
+
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+cp "$BIN" "$APP/Contents/MacOS/MetalXMR"
+cat > "$APP/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>MetalXMR</string>
+  <key>CFBundleDisplayName</key><string>MetalXMR</string>
+  <key>CFBundleIdentifier</key><string>app.metalxmr.wallet</string>
+  <key>CFBundleExecutable</key><string>MetalXMR</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.finance</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+</dict>
+</plist>
+PLIST
+
+# Signature locale avec le « hardened runtime ». Le JIT de RandomX exige l'autorisation
+# allow-jit ; rien d'autre n'est ouvert (pas de mémoire exécutable non signée, pas de
+# variables DYLD, pas de bibliothèques tierces).
+cat > build/MetalXMR.entitlements <<'ENT'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.cs.allow-jit</key><true/>
+</dict>
+</plist>
+ENT
+codesign --force --sign - --options runtime --entitlements build/MetalXMR.entitlements "$APP"
+echo "OK : $APP"
